@@ -93,6 +93,17 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     Log ('no download manifest at ' + $manifestPath + '; package hashes cannot be checked')
 }
 
+# A .msu is a CAB. A file that starts with something else (a WIM saved as
+# .msu, for example) would only surface as an opaque DISM failure after a full
+# mount, so it is refused here where the message still names the file.
+foreach ($pkg in $Packages) {
+    $container = Test-WinISOPackageContainer -Path ([string]$pkg)
+    if (-not $container.Ok) {
+        Log ('CONTAINER ERROR: ' + $container.Detail)
+        throw ('refusing to integrate ' + (Split-Path $pkg -Leaf) + ': ' + $container.Detail)
+    }
+}
+
 if ($DryRun) { Log 'DryRun: packages verified, stopping before mount'; exit 0 }
 
 # ---------- 3. mount + integrate ----------

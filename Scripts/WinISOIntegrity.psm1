@@ -288,6 +288,55 @@ function Test-WinISOPackageOrder {
     return $problems
 }
 
+# An MSU is a CAB, so DISM /Add-Package only accepts a file that starts with
+# the cabinet signature MSCF. The catalog has served files named .msu whose
+# first bytes are a WIM header ("MSWIM"); Add-Package then spends the whole
+# mount before failing with 0x80070570. Reading the first bytes turns that into
+# one line before anything is mounted or extracted.
+function Test-WinISOPackageContainer {
+    param([string]$Path = '')
+    $res = [ordered]@{ Ok = $false; Detail = '' }
+    if (-not $Path) {
+        $res.Detail = 'no package path was given'
+        return [pscustomobject]$res
+    }
+    $leaf = [System.IO.Path]::GetFileName($Path)
+    $magic = ''
+    $bytes = [long]0
+    try {
+        $bytes = [long](Get-Item -LiteralPath $Path -ErrorAction Stop).Length
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            # Five bytes: MSCF is four, MSWIM is five.
+            for ($i = 0; $i -lt 5; $i++) {
+                $b = $stream.ReadByte()
+                if ($b -lt 0) { break }
+                $magic += $b.ToString('x2')
+            }
+        }
+        finally { $stream.Dispose() }
+    }
+    catch {
+        $res.Detail = ($leaf + ' could not be read: ' + $_.Exception.Message)
+        return [pscustomobject]$res
+    }
+    if ($bytes -lt 1024) {
+        $res.Detail = ($leaf + ' is only ' + $bytes + ' bytes, too small to be an MSU/CAB.')
+        return [pscustomobject]$res
+    }
+    if ($magic -like '4d5357494d*') {
+        $res.Detail = ($leaf + ' is a WIM container (MSWIM), not an MSU/CAB: DISM /Add-Package cannot use it. Replace it with a real package from the Microsoft Update Catalog.')
+        return [pscustomobject]$res
+    }
+    if ($magic -notlike '4d534346*') {
+        $res.Detail = ($leaf + ' does not begin with the cabinet signature MSCF (magic ' + $magic + '), so DISM /Add-Package cannot use it.')
+        return [pscustomobject]$res
+    }
+    $res.Ok = $true
+    $res.Detail = ($leaf + ' is a CAB/MSU, ' + [math]::Round($bytes / 1MB, 1) + ' MB')
+    return [pscustomobject]$res
+}
+
 # Parses the output of
 #   DISM /English /Get-PackageInfo /PackagePath:<file.msu>
 # which reads the package metadata without mounting an image. Only the fields

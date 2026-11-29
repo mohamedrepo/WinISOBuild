@@ -355,6 +355,12 @@ function Invoke-WinISOIndexServicing {
             foreach ($pkg in @($Packages)) {
                 $n++
                 $kb = Get-TaskKb -Name (Split-Path $pkg -Leaf)
+                $container = Test-WinISOPackageContainer -Path ([string]$pkg)
+                if (-not $container.Ok) {
+                    Write-TaskLog -Log $Log -Message ('  [' + $n + '/' + @($Packages).Count + '] NOT A PACKAGE ' + $kb + ': ' + $container.Detail)
+                    $failed += [pscustomobject]@{ kb = $kb; file = (Split-Path $pkg -Leaf); result = 'not-a-package'; detail = $container.Detail }
+                    continue
+                }
                 $info = $null
                 $pi = Invoke-TaskDism -Arguments @('/English', '/Get-PackageInfo', ('/PackagePath:' + $pkg)) -LogFile $LogFile -Log $Log -DismPath $DismPath
                 if ($pi.Code -eq 0) { $info = ConvertFrom-WinISOPackageInfoText -Text $pi.Text }
@@ -530,6 +536,12 @@ function Invoke-WinISOBootWimServicing {
         foreach ($pkg in @($Packages)) {
             if (-not $pkg) { continue }
             $kb = Get-TaskKb -Name (Split-Path $pkg -Leaf)
+            $container = Test-WinISOPackageContainer -Path ([string]$pkg)
+            if (-not $container.Ok) {
+                Write-TaskLog -Log $Log -Message ('  WinPE package not a CAB/MSU: ' + $kb + ' - ' + $container.Detail)
+                $failed += [pscustomobject]@{ kb = $kb; file = (Split-Path $pkg -Leaf); result = 'not-a-package'; detail = $container.Detail }
+                continue
+            }
             $r = Invoke-TaskDism -Arguments @('/English', ('/Image:' + $MountDir), '/Add-Package', ('/PackagePath:' + $pkg), '/NoRestart') -LogFile $LogFile -Log $Log -DismPath $DismPath
             if ($r.Code -eq 0) {
                 Write-TaskLog -Log $Log -Message ('  WinPE package added: ' + $kb)

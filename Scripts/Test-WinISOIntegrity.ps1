@@ -153,6 +153,23 @@ Applicable : Yes
         if (Test-WinISOPackageAlreadyInImage -Kind 'lcu' -PackageBuild 22621 -PackageRevision 4317 -ImageBuild 22621 -ImageRevision 4000) { $problems += 'an LCU newer than the image was reported as present' }
         if (Test-WinISOPackageAlreadyInImage -Kind 'netfx' -PackageBuild 22621 -PackageRevision 4317 -ImageBuild 22621 -ImageRevision 9999) { $problems += 'the .NET rollup must not be judged by image level' }
 
+        # 5b. container guard: DISM only accepts a CAB, so a payload that is not
+        # MSCF is refused before anything is mounted.
+        $probeCab = Join-Path $tmp 'probe-package.msu'
+        $probeWim = Join-Path $tmp 'probe-wim.msu'
+        $cabBytes = New-Object byte[] 4096
+        $cabBytes[0] = 0x4d; $cabBytes[1] = 0x53; $cabBytes[2] = 0x43; $cabBytes[3] = 0x46
+        [System.IO.File]::WriteAllBytes($probeCab, $cabBytes)
+        $wimBytes = New-Object byte[] 4096
+        $wimBytes[0] = 0x4d; $wimBytes[1] = 0x53; $wimBytes[2] = 0x57; $wimBytes[3] = 0x49; $wimBytes[4] = 0x4d
+        [System.IO.File]::WriteAllBytes($probeWim, $wimBytes)
+        $cabCheck = Test-WinISOPackageContainer -Path $probeCab
+        if (-not $cabCheck.Ok) { $problems += 'the container guard refused a CAB payload' }
+        $wimCheck = Test-WinISOPackageContainer -Path $probeWim
+        if ($wimCheck.Ok) { $problems += 'the container guard accepted a WIM payload' }
+        elseif ($wimCheck.Detail -notmatch 'MSWIM') { $problems += 'the WIM rejection did not name MSWIM' }
+        if ((Test-WinISOPackageContainer -Path (Join-Path $tmp 'no-such.msu')).Ok) { $problems += 'the container guard accepted a missing file' }
+
         # 6. unattend validation, using the real generator
         $gen = Join-Path $PSScriptRoot 'New-UnattendXml.ps1'
         $answer = Join-Path $tmp 'unattend.xml'
@@ -215,7 +232,7 @@ Applicable : Yes
         foreach ($p in $problems) { Write-Host ('  - ' + $p) }
         exit 2
     }
-    Write-Host 'SELFTEST OK: MD5/SHA256 hashing, sidecar parsing, manifest payload verification, package ordering and already-applied rules, unattend validation, profile round-trip, ADK guidance, media manifest verification, answer-file secret audit.'
+    Write-Host 'SELFTEST OK: MD5/SHA256 hashing, sidecar parsing, manifest payload verification, package container guard, package ordering and already-applied rules, unattend validation, profile round-trip, ADK guidance, media manifest verification, answer-file secret audit.'
     exit 0
 }
 

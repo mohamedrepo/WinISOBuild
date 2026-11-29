@@ -2397,6 +2397,17 @@ function Invoke-WinISOServiceImage {
                         Add-WinISOLogLine -Path $log -Line ($pkg.Kb + ': already contained; skipped')
                         continue
                     }
+                    # A .msu is a CAB: a WIM saved as .msu is rejected here
+                    # rather than after a whole mount of DISM time.
+                    $container = Test-WinISOPackageContainer -Path ([string]$pkg.Path)
+                    if (-not $container.Ok) {
+                        $pkgResult.Result = 'not-a-package'
+                        $pkgResult.Note = $container.Detail
+                        $img.Errors.Add($pkg.Kb + ': ' + $container.Detail)
+                        Add-WinISOLogLine -Path $log -Line ($pkg.Kb + ': not a package, nothing sent to DISM - ' + $container.Detail)
+                        $img.Updates.Add([pscustomobject]$pkgResult)
+                        continue
+                    }
                     $cabPath = Expand-WinISOMsuToCab -PackagePath $pkg.Path -WorkDir (Join-Path $full 'Updates\_expanded') -LogPath $log
                     if (-not $cabPath -and (Test-Path -LiteralPath ([string]$pkg.Path) -PathType Leaf)) { $cabPath = [string]$pkg.Path }
                     if (-not $cabPath) {
@@ -2467,10 +2478,6 @@ function Invoke-WinISOServiceImage {
                     $u = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $mountDir), '/Discard') -TimeoutSeconds 2400 -LogPath $log
                     $mounted = $false
                     $img.Errors.Add('Mount discarded (not committed) because this image had errors.')
-                    # Record the failed image before leaving the loop: a bare
-                    # `continue` skips the Add below, and the phase then reports
-                    # "nothing was applied" instead of "servicing failed".
-                    $imageResults.Add([pscustomobject]$img)
                     continue
                 }
                 $u = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $mountDir), '/Commit') -TimeoutSeconds 2400 -LogPath $log
@@ -2496,8 +2503,12 @@ function Invoke-WinISOServiceImage {
                 else {
                     Add-WinISOLogLine -Path $log -Line ('WARNING: ' + $mountDir + ' still appears in /Get-MountedImageInfo; manual cleanup required.')
                 }
+                # Recorded here so every exit from the loop (mount failure,
+                # discard, commit failure) reaches the results, not just the
+                # success path: a bare `continue` used to skip the Add and the
+                # phase then reported "nothing was applied".
+                $imageResults.Add([pscustomobject]$img)
             }
-            $imageResults.Add([pscustomobject]$img)
         }
 
         # Post-mutation verification: WIM still has the expected indexes.
@@ -3262,8 +3273,8 @@ function Invoke-WinISORebuildMedia {
             $letter = Get-WinISOAttachedIsoLetter -ImagePath $isoPath -Before $before
             if ($letter) {
                 $okBoot = Test-Path -LiteralPath ($letter + ':\sources\boot.wim')
-                # Parenthesise each Test-Path: without the parentheses PowerShell
-                # parses "-or" as a parameter of the command, not an operator.
+                # Each Test-Path is parenthesised: bare, PowerShell reads
+                # "-or" as a parameter of Test-Path, not as an operator.
                 $okInstall = (Test-Path -LiteralPath ($letter + ':\sources\install.wim')) -or (Test-Path -LiteralPath ($letter + ':\sources\install.esd'))
                 $okBios = Test-Path -LiteralPath ($letter + ':\boot\etfsboot.com')
                 $okUefi = Test-Path -LiteralPath ($letter + ':\efi\microsoft\boot\efisys.bin')

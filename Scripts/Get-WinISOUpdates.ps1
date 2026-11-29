@@ -41,6 +41,11 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
 $script:ModulePath = Join-Path $PSScriptRoot 'WinISOService.psm1'
+# The container guard lives in the integrity module, so this script, Phase 4,
+# Invoke-WinISOIntegrate and WinISOBuildTasks all reject a non-CAB payload the
+# same way and with the same message.
+$script:IntegrityModule = Join-Path $PSScriptRoot 'WinISOIntegrity.psm1'
+Import-Module -Name $script:IntegrityModule -Force -ErrorAction Stop
 $script:DownloadDialog = 'https://www.catalog.update.microsoft.com/DownloadDialog.aspx'
 # The catalog identifies the tool by its release version; VERSION is the source.
 $script:AppVersion = '0.0.0-unknown'
@@ -83,7 +88,10 @@ function Test-WinISOCatalogSize {
         $delta = [math]::Abs([double]$catalog - [double]$Bytes)
         if ($delta -gt $tolerance) {
             $ok = $false
-            $detail = ('the catalog lists ' + $Text + ' (' + $catalog + ' bytes) but the file is ' + $Bytes + ' bytes')
+            # The results table wraps its size cell, so collapse the whitespace
+            # before it lands in a log line.
+            $shown = (([string]$Text) -replace '\s+', ' ').Trim()
+            $detail = ('the catalog lists ' + $shown + ' (' + $catalog + ' bytes) but the file is ' + $Bytes + ' bytes')
         }
     }
     return [pscustomobject]@{ CatalogBytes = $catalog; Ok = $ok; Detail = $detail }
@@ -577,6 +585,21 @@ downloadInformation[0].files[1].fileName = 'other.cab';
     elseif ($parsed[0].Sha1 -ne 'a840f48f81e79f45131128f9f823633a59f57879') { $problems += 'dialog parser lost the SHA1 digest' }
     elseif ([string]$parsed[0].Sha256 -notmatch '^[0-9a-f]{64}$') { $problems += 'dialog parser lost the SHA256 digest' }
 
+    # Container guard: a CAB is accepted, a WIM under an .msu name is refused.
+    $kindProbe = Join-Path ([System.IO.Path]::GetTempPath()) ('winiso-kind-' + [guid]::NewGuid().ToString('n') + '.msu')
+    try {
+        $kindBytes = New-Object byte[] 4096
+        $kindBytes[0] = 0x4d; $kindBytes[1] = 0x53; $kindBytes[2] = 0x43; $kindBytes[3] = 0x46
+        [System.IO.File]::WriteAllBytes($kindProbe, $kindBytes)
+        if (-not (Test-WinISOPackageContainer -Path $kindProbe).Ok) { $problems += 'container guard rejected a CAB' }
+        $kindBytes[2] = 0x57; $kindBytes[3] = 0x49; $kindBytes[4] = 0x4d
+        [System.IO.File]::WriteAllBytes($kindProbe, $kindBytes)
+        $wimProbe = Test-WinISOPackageContainer -Path $kindProbe
+        if ($wimProbe.Ok) { $problems += 'container guard accepted a WIM' }
+        elseif ($wimProbe.Detail -notmatch 'MSWIM') { $problems += 'container guard rejection did not name MSWIM' }
+    }
+    finally { Remove-Item -LiteralPath $kindProbe -Force -ErrorAction SilentlyContinue }
+
     if ($problems.Count -gt 0) {
         Write-Host 'SELFTEST FAILED:'
         $problems | ForEach-Object { Write-Host ('  - ' + $_) }
@@ -733,12 +756,19 @@ if ($ListOnly) {
 
 $manifestFiles = New-Object System.Collections.Generic.List[System.Management.Automation.PSObject]
 $hashFailures = @()
+$sizeFailures = @()
+$unusable = @()
 $quarantined = @()
 $totalBytes = 0
 $dlIndex = 0
 foreach ($c in $toProcess) {
     $guid = [string]$c.UpdateGuid
     if (-not $guid) { Write-Host ('SKIP ' + $c.Kb + ': no catalog GUID'); continue }
+    # The catalog publishes ONE size for the whole update, and an update is
+    # usually two files (checkpoint SSU + LCU). The bytes of this update's
+    # files are summed and compared once, after the last file is handled.
+    $kbEntries = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
+    $kbSum = [long]0
     Write-Host ('Resolving download URL for ' + $c.Kb + ' ...')
     $files = @()
     try { $files = @(Get-WinISODownloadFiles -Guid $guid) } catch { Write-Host ('  failed: ' + $_.Exception.Message); continue }
@@ -753,12 +783,21 @@ foreach ($c in $toProcess) {
         if (Test-Path -LiteralPath $dest) {
             Write-Host ('  exists, checking: ' + $name)
             $existingBytes = [long](Get-Item -LiteralPath $dest).Length
-            $sizeCheck = Test-WinISOCatalogSize -Text ([string]$c.Size) -Bytes $existingBytes
             $hashCheck = Test-WinISOFileDigest -Path $dest -ExpectedSha1 $catalogSha1 -ExpectedSha256 $catalogSha256
             if ($hashCheck.Ok) {
-                if (-not $sizeCheck.Ok) { Write-Host ('  WARNING: ' + $name + ' does not match the catalog size: ' + $sizeCheck.Detail) }
-                else { Write-Host ('  ' + $hashCheck.Detail) }
-                $manifestFiles.Add([pscustomobject]@{ kb = [string]$c.Kb; kind = [string]$c.Kind; missed_state = [string]$c.MissedState; url = $u; file = $name; bytes = $existingBytes; catalog_bytes = $sizeCheck.CatalogBytes; size_match = $sizeCheck.Ok; catalog_sha1 = $catalogSha1; catalog_sha256 = $catalogSha256; hash_match = [bool]$hashCheck.Ok; digest = $hashCheck.Detail; sha256 = $hashCheck.Sha256.ToUpperInvariant() })
+                Write-Host ('  ' + $hashCheck.Detail)
+                # A correct download of the wrong container is still unusable:
+                # the catalog has served WIMs under .msu names.
+                $payload = Test-WinISOPackageContainer -Path $dest
+                if ($payload.Ok) { Write-Host ('  ' + $payload.Detail) }
+                else {
+                    Write-Host ('  DL-UNUSABLE ' + $payload.Detail)
+                    $unusable += [string]$name
+                }
+                $entry = [pscustomobject]@{ kb = [string]$c.Kb; kind = [string]$c.Kind; missed_state = [string]$c.MissedState; url = $u; file = $name; bytes = $existingBytes; kb_bytes = [long]0; catalog_bytes = [long]0; size_match = $true; payload_ok = [bool]$payload.Ok; payload_detail = [string]$payload.Detail; catalog_sha1 = $catalogSha1; catalog_sha256 = $catalogSha256; hash_match = [bool]$hashCheck.Ok; digest = $hashCheck.Detail; sha256 = $hashCheck.Sha256.ToUpperInvariant() }
+                $manifestFiles.Add($entry)
+                $kbEntries.Add($entry)
+                $kbSum += $existingBytes
                 continue
             }
             # An existing file that fails its published digest must leave Updates\,
@@ -794,10 +833,37 @@ foreach ($c in $toProcess) {
         }
         $actualBytes = [long]$saved.Bytes
         Write-Host ('DL-DONE ' + $name + ' ' + (Format-WinISOMebibytes $actualBytes) + 'MB')
-        $sizeCheck = Test-WinISOCatalogSize -Text ([string]$c.Size) -Bytes $actualBytes
-        if (-not $sizeCheck.Ok) { Write-Host ('  WARNING: ' + $name + ' does not match the catalog size: ' + $sizeCheck.Detail) }
-        else { Write-Host ('  ' + $saved.Detail) }
-        $manifestFiles.Add([pscustomobject]@{ kb = [string]$c.Kb; kind = [string]$c.Kind; missed_state = [string]$c.MissedState; url = $u; file = $name; bytes = $actualBytes; catalog_bytes = $sizeCheck.CatalogBytes; size_match = $sizeCheck.Ok; catalog_sha1 = $catalogSha1; catalog_sha256 = $catalogSha256; hash_match = $true; digest = [string]$saved.Detail; sha256 = [string]$saved.Sha256 })
+        Write-Host ('  ' + $saved.Detail)
+        $payload = Test-WinISOPackageContainer -Path $dest
+        if ($payload.Ok) { Write-Host ('  ' + $payload.Detail) }
+        else {
+            Write-Host ('  DL-UNUSABLE ' + $payload.Detail)
+            $unusable += [string]$name
+        }
+        $entry = [pscustomobject]@{ kb = [string]$c.Kb; kind = [string]$c.Kind; missed_state = [string]$c.MissedState; url = $u; file = $name; bytes = $actualBytes; kb_bytes = [long]0; catalog_bytes = [long]0; size_match = $true; payload_ok = [bool]$payload.Ok; payload_detail = [string]$payload.Detail; catalog_sha1 = $catalogSha1; catalog_sha256 = $catalogSha256; hash_match = $true; digest = [string]$saved.Detail; sha256 = [string]$saved.Sha256 }
+        $manifestFiles.Add($entry)
+        $kbEntries.Add($entry)
+        $kbSum += $actualBytes
+    }
+    # One comparison per update, against the sum of its files. The published
+    # size is rounded to one decimal, so Test-WinISOCatalogSize allows 2%.
+    $sizeCheck = Test-WinISOCatalogSize -Text ([string]$c.Size) -Bytes $kbSum
+    foreach ($e in $kbEntries) {
+        $e.catalog_bytes = [long]$sizeCheck.CatalogBytes
+        $e.size_match = [bool]$sizeCheck.Ok
+        $e.kb_bytes = $kbSum
+    }
+    if ($kbEntries.Count -eq 0) { continue }
+    if ($sizeCheck.CatalogBytes -le 0) {
+        Write-Host ('  size check: ' + $c.Kb + ' - the catalog publishes no size for this update, so ' + $kbSum + ' bytes cannot be cross-checked')
+        continue
+    }
+    if ($sizeCheck.Ok) { Write-Host ('  size check: ' + $c.Kb + ' - ' + $kbSum + ' bytes match the catalog size of ' + [math]::Round($sizeCheck.CatalogBytes / 1MB, 1) + ' MB') }
+    else {
+        # Fatal: the bytes are not the set the catalog describes, so the update
+        # must not be used. The run ends non-zero below instead of warning.
+        Write-Host ('DL-SIZE MISMATCH ' + $c.Kb + ': ' + $sizeCheck.Detail + '. The downloaded files are not the set the catalog publishes; do not service with them.')
+        $sizeFailures += [string]$c.Kb
     }
 }
 $totalMb = [math]::Round($totalBytes / 1MB, 1)
@@ -809,6 +875,14 @@ if (@($hashFailures).Count -gt 0) {
 else { Write-Host 'DL-VERIFY OK: every file matches the digest the catalog publishes.' }
 if (@($quarantined).Count -gt 0) {
     Write-Host ('DL-QUARANTINE ' + @($quarantined).Count + ' bad copy(ies) moved to ' + $quarantineDir)
+}
+if (@($sizeFailures).Count -gt 0) {
+    Write-Host ('DL-SIZE FAILED for ' + @($sizeFailures).Count + ' update(s): ' + (@($sizeFailures) -join ', '))
+    Write-Host 'The bytes of those updates do not add up to the size the catalog publishes, so the set is incomplete or not what the catalog offers. Nothing here is usable; fix the download before servicing.'
+}
+if (@($unusable).Count -gt 0) {
+    Write-Host ('DL-UNUSABLE ' + @($unusable).Count + ' file(s) are not CAB/MSU packages: ' + (@($unusable) -join ', '))
+    Write-Host 'The catalog served a container DISM cannot apply. The bytes are what was published, so re-downloading will not help; do not service with these files.'
 }
 
 $manifest = [ordered]@{
@@ -827,6 +901,10 @@ $manifest = [ordered]@{
     quarantine_dir = $quarantineDir
     hash_verified  = (@($manifestFiles | Where-Object { $_.hash_match }).Count)
     hash_failures  = @($hashFailures)
+    size_verified  = (@($manifestFiles | Where-Object { $_.size_match }).Count)
+    size_failures  = @($sizeFailures)
+    payload_verified = (@($manifestFiles | Where-Object { $_.payload_ok }).Count)
+    unusable       = @($unusable)
     quarantined    = @($quarantined)
     files          = @($manifestFiles)
 }
@@ -868,3 +946,6 @@ if (Test-Path -LiteralPath $updateManifestPath) {
 Write-Host ''
 Write-Host ('Downloaded/verified ' + @($manifestFiles).Count + ' package file(s), ' + (@($manifestFiles | Where-Object { $_.hash_match }).Count) + ' with a matching catalog digest.')
 Write-Host ('Manifest: ' + $manifestPath)
+# A size mismatch is fatal: exit non-zero so the caller (GUI or orchestrator)
+# stops instead of servicing an image with a set the catalog never published.
+if (@($sizeFailures).Count -gt 0 -or @($unusable).Count -gt 0) { exit 1 }
