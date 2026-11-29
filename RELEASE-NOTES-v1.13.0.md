@@ -1,4 +1,4 @@
-# v1.12.1 — the right cumulative update, and the newest level
+# v1.13.0 — the right cumulative update, and the newest level
 
 Two defects made a run look successful while changing nothing, and one made
 validation fail on a perfectly good ISO. All three are fixed.
@@ -76,7 +76,7 @@ extraction.
 
 ## Upgrade notes
 
-- `VERSION` is 1.12.1; tag the same commit `v1.12.1`.
+- `VERSION` is 1.13.0; tag the same commit `v1.13.0`.
 - A `State\SERVICED-LEVEL.json` written by 1.12.0 for a run that applied nothing
   is ignored automatically; no manual cleanup is needed.
 - Phase 4 does not yet validate that a package file really is an MSU/CAB. A file
