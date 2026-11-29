@@ -43,6 +43,7 @@ param(
     [string]$Build = '',
     [string]$Architecture = '',
     [switch]$SkipHash,
+    [switch]$IncludeOptional,
     [switch]$CleanupWorkspace,
     [switch]$KeepBuildBackup,
     [switch]$CleanupUpdates,
@@ -192,6 +193,7 @@ try {
             3 {
                 if ($Build) { $par.Build = [int]$Build }
                 if ($Architecture) { $par.Architecture = $Architecture }
+                $par.IncludeOptional = [bool]$IncludeOptional
             }
             4 {
                 if ($UpdateManifest) { $par.UpdateManifest = $UpdateManifest }
@@ -199,6 +201,7 @@ try {
                 if ($ImageIndexes) { $par.ImageIndexes = $ImageIndexes }
                 $par.RunCleanup = [bool]$RunCleanup
                 $par.ResetBase = [bool]$ResetBase
+                $par.IncludeOptional = [bool]$IncludeOptional
             }
             5 {
                 $par.Unattend = $Unattend

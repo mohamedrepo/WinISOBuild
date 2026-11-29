@@ -66,12 +66,19 @@ Write-Host 'Get-WinISOServicedLevel'
 $ws = Join-Path $env:TEMP ('winiso-level-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path (Join-Path $ws 'State') -Force
 @'
-{ "build": 26300, "revision": 9974, "level_source": "applied-package", "edition": "Windows 11 Pro", "output_iso_name": "windows11pro26300.9974.iso" }
+{ "build": 26300, "revision": 9974, "level_source": "applied-package", "applied_kb": ["KB5132061"], "edition": "Windows 11 Pro", "output_iso_name": "windows11pro26300.9974.iso" }
 '@ | Set-Content -LiteralPath (Join-Path $ws 'State\SERVICED-LEVEL.json') -Encoding UTF8
 $g = Get-WinISOServicedLevel -Workspace $ws
 Check 'reads the commit record' ($g.Build.ToString() + '.' + $g.Revision.ToString()) '26300.9974'
 Check 'reads the recorded edition' $g.Edition 'Windows 11 Pro'
 Check 'reads the level source' $g.LevelSource 'applied-package'
+# A record that names no applied package describes a run that changed nothing
+# (1.12.0 wrote one); it must not keep naming later builds after the source level.
+@'
+{ "build": 26300, "revision": 9457, "level_source": "image", "applied_kb": [], "edition": "Windows 11 Pro" }
+'@ | Set-Content -LiteralPath (Join-Path $ws 'State\SERVICED-LEVEL.json') -Encoding UTF8
+$gEmpty = Get-WinISOServicedLevel -Workspace $ws
+Check 'empty applied-kb record is ignored' ($gEmpty.Build.ToString() + '.' + $gEmpty.Revision.ToString()) '0.0'
 Remove-Item -LiteralPath $ws -Recurse -Force
 Remove-Item -LiteralPath $manifest -Force
 

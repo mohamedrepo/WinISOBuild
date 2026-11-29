@@ -65,6 +65,7 @@ function New-WinISOOrchestratorArgs {
         [string]$UnattendFile = '',
         [string]$OutputIsoName = '',
         [switch]$RunResetBase,
+        [switch]$IncludeOptional,
         [switch]$Force,
         [int[]]$SkipPhase = @()
     )
@@ -82,6 +83,7 @@ function New-WinISOOrchestratorArgs {
     if ($RunCleanup -and $RunResetBase) { $a += '-ResetBase' }
     if ($UnattendFile) { $a += '-UnattendFile'; $a += $UnattendFile }
     if ($OutputIsoName) { $a += '-OutputIsoName'; $a += $OutputIsoName }
+    if ($IncludeOptional) { $a += '-IncludeOptional' }
     if ($Force) { $a += '-Force' }
     if ($SkipPhase -and $SkipPhase.Count -gt 0) { $a += '-SkipPhase'; $a += (($SkipPhase | ForEach-Object { [string]$_ }) -join ',') }
     return ,$a
@@ -451,7 +453,7 @@ $btnDl.Text = 'Search + download'; $btnDl.Size = New-Object System.Drawing.Size(
 $chkMissed = New-Object System.Windows.Forms.CheckBox
 $chkMissed.Text = 'Only missed'; $chkMissed.AutoSize = $true; $chkMissed.Checked = $true; $chkMissed.Location = '282,134'
 $chkOpt = New-Object System.Windows.Forms.CheckBox
-$chkOpt.Text = 'Optional'; $chkOpt.AutoSize = $true; $chkOpt.Location = '378,134'
+$chkOpt.Text = 'Optional (preview)'; $chkOpt.AutoSize = $true; $chkOpt.Location = '378,134'
 $progUp = New-Object System.Windows.Forms.ProgressBar
 $progUp.Style = 'Continuous'; $progUp.Maximum = 100; $progUp.Visible = $false
 $progUp.Location = '14,160'; $progUp.Size = New-Object System.Drawing.Size(230, 14)
@@ -1170,7 +1172,8 @@ function Start-Run {
 
     $args = New-WinISOOrchestratorArgs -Workspace $ws -SourceIso $iso -TargetPhase $TargetPhase -Profile ([string]$cmbPf.SelectedItem) `
             -Drivers $drv -ImageIndexes $idx -UnattendFile $uaFile -OutputIsoName $outName -SkipPhase $skip `
-            -RunCleanup:([bool]$chkCleanup.Checked) -RunResetBase:([bool]$chkCleanup.Checked) -Force:$force
+            -RunCleanup:([bool]$chkCleanup.Checked) -RunResetBase:([bool]$chkCleanup.Checked) `
+            -IncludeOptional:([bool]$chkOpt.Checked) -Force:$force
 
     $logDir = Join-Path $env:TEMP ('winiso-gui-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     [void](New-Item -ItemType Directory -Path $logDir -Force)

@@ -71,6 +71,15 @@ function Get-WinISOFilePath {
     return (Join-Path $Workspace $Relative)
 }
 
+function Test-WinISOUpdateApplied {
+    # Phase 4 records 'integrated' when Add-Package succeeded and
+    # 'already-contained' when the package was already in the image. Both mean the
+    # image carries that update, which is what the level readers and the applied-KB
+    # record care about; 'Applied' is accepted for older result files.
+    param([string]$Result)
+    return ($Result -eq 'Applied' -or $Result -eq 'integrated' -or $Result -eq 'already-contained')
+}
+
 function Write-WinISOLatestAppliedMsu {
     # Records the exact KB/build level of the latest successful servicing run so the
     # output ISO naming and GUI summary can refer to the latest successfully applied MSU,
@@ -87,7 +96,7 @@ function Write-WinISOLatestAppliedMsu {
     $applied = @()
     foreach ($img in @($ServicingResults.images)) {
         foreach ($u in @($img.Updates)) {
-            if ([string]$u.Result -eq 'Applied') {
+            if (Test-WinISOUpdateApplied ([string]$u.Result)) {
                 $applied += [string]$u.Kb
             }
         }
@@ -112,7 +121,7 @@ function Write-WinISOLatestAppliedMsu {
     foreach ($img in @($ServicingResults.images)) {
         $kbList = @()
         foreach ($u in @($img.Updates)) {
-            if ([string]$u.Result -eq 'Applied') { $kbList += [string]$u.Kb }
+            if (Test-WinISOUpdateApplied ([string]$u.Result)) { $kbList += [string]$u.Kb }
         }
         if ($kbList.Count -gt 0) {
             $byIndex[[int]$img.Index] = @{
@@ -159,7 +168,7 @@ function Get-WinISOAppliedUpdateLevel {
     $applied = New-Object 'System.Collections.Generic.List[string]'
     foreach ($img in @($ServicingResults.images)) {
         foreach ($u in @($img.Updates)) {
-            if ([string]$u.Result -ne 'Applied') { continue }
+            if (-not (Test-WinISOUpdateApplied ([string]$u.Result))) { continue }
             $kb = [string]$u.Kb
             if ($kb -and -not $applied.Contains($kb)) { $applied.Add($kb) }
         }
@@ -233,6 +242,134 @@ function Get-WinISOAppliedUpdateLevel {
     }
 }
 
+function Select-WinISOCatalogRow {
+    # One row per KB id. The catalog lists the same KB for several Windows
+    # versions, newest-first, so the first row returned for a KB is often another
+    # version's package; keep the row that names this image's build, version and
+    # architecture instead. Falls back to the first row when nothing matches.
+    param(
+        [object[]]$Rows = @(),
+        [int]$Build = 0,
+        [string]$VersionHint = '',
+        [string]$Architecture = ''
+    )
+    $byKb = @{}
+    foreach ($row in @($Rows)) {
+        $kbId = [string]$row.Kb
+        if (-not $kbId) { continue }
+        $rowTitle = [string]$row.Title
+        $score = 0
+        if ($Build -gt 0 -and $rowTitle -match ('\(' + [string]$Build + '\.\d{1,6}\)')) { $score += 4 }
+        if ($VersionHint -and $rowTitle -match ('(?i)version\s+' + [regex]::Escape($VersionHint) + '\b')) { $score += 2 }
+        if ($Architecture -and $rowTitle -match ('(?i)\b' + [regex]::Escape($Architecture) + '\b')) { $score += 1 }
+        if (-not $byKb.ContainsKey($kbId) -or $score -gt $byKb[$kbId].Score) {
+            $byKb[$kbId] = @{ Row = $row; Score = $score }
+        }
+    }
+    $picked = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
+    foreach ($kb in @($byKb.Keys)) { $picked.Add($byKb[$kb].Row) }
+    return $picked.ToArray()
+}
+
+function Get-WinISOUpdateType {
+    # The query that returned a row is not its kind: the cumulative-update query
+    # also returns Setup Dynamic Updates and .NET rollups. The title is the kind.
+    param([string]$Title)
+    if ($Title -match '(?i)servicing stack') { return 'SSU' }
+    if ($Title -match '(?i)\.NET Framework') { return '.NET CU' }
+    if ($Title -match '(?i)(dynamic update|setup)') { return 'Setup & Dynamic Updates' }
+    return 'Latest CU'
+}
+
+function Get-WinISOUpdateLevelFromTitle {
+    # Level a cumulative update declares in its title, for example
+    # "... (KB5132057) (26300.10075)" -> 26300 / 10075. Used to order packages
+    # oldest-first, because a preview (D week) revision is HIGHER than the same
+    # month's security (B week) revision and applying them out of order fails.
+    param([string]$Title)
+    $m = [regex]::Match([string]$Title, '\((\d{5})\.(\d{1,6})\)')
+    if ($m.Success) { return [pscustomobject]@{ Build = [int]$m.Groups[1].Value; Revision = [int]$m.Groups[2].Value } }
+    return [pscustomobject]@{ Build = 0; Revision = 0 }
+}
+
+function Select-WinISONewestCumulativeUpdate {
+    # One cumulative update per base build. The newer revision supersedes the
+    # older one, so integrating both only buys a second multi-minute DISM pass
+    # per edition and risks a hard error that discards the image. Only packages
+    # that declare a level in their title take part; anything else is left alone
+    # because there is nothing to compare.
+    param(
+        [object[]]$Candidates = @(),
+        [string[]]$Kbs = @()
+    )
+    $newest = @{}
+    foreach ($c in @($Candidates)) {
+        if ([string]$c.type -ne 'Latest CU') { continue }
+        $kb = [string]$c.kb
+        if (-not $kb -or $Kbs -notcontains $kb) { continue }
+        $lv = Get-WinISOUpdateLevelFromTitle -Title ([string]$c.title)
+        if ([int]$lv.Build -le 0 -or [int]$lv.Revision -le 0) { continue }
+        $key = [string]$lv.Build
+        if (-not $newest.ContainsKey($key) -or [int]$lv.Revision -gt [int]$newest[$key].Revision) {
+            $newest[$key] = [pscustomobject]@{ Revision = [int]$lv.Revision; Kb = $kb }
+        }
+    }
+    $winnerKbs = @($newest.Values | ForEach-Object { [string]$_.Kb })
+    $dropped = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($c in @($Candidates)) {
+        if ([string]$c.type -ne 'Latest CU') { continue }
+        $kb = [string]$c.kb
+        if (-not $kb -or $Kbs -notcontains $kb) { continue }
+        $lv = Get-WinISOUpdateLevelFromTitle -Title ([string]$c.title)
+        if ([int]$lv.Build -le 0) { continue }
+        if ($winnerKbs -notcontains $kb -and -not $dropped.Contains($kb)) { $dropped.Add($kb) }
+    }
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in @($Kbs)) { if (-not $dropped.Contains([string]$k)) { $kept.Add([string]$k) } }
+    return @{ Kbs = @($kept); Dropped = @($dropped) }
+}
+
+function Select-WinISOUpdatePackages {
+    # The KBs Phase 4 services, from an update manifest.
+    #   Required + Recommended always.
+    #   Optional only with -IncludeOptional, and only cumulative updates: the same
+    #   bucket also holds Setup / Safe OS dynamic updates, which patch boot.wim and
+    #   WinRE and cannot be added to install.wim.
+    param([object]$Manifest = $null, [switch]$IncludeOptional)
+    if (-not $Manifest) { return @() }
+    $kbs = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($bucket in @('Required', 'Recommended')) {
+        $inBucket = $Manifest.buckets.$bucket
+        if (-not $inBucket) { continue }
+        foreach ($k in @($inBucket)) {
+            $kb = [string]$k
+            if ($kb -and -not $kbs.Contains($kb)) { $kbs.Add($kb) }
+        }
+    }
+    if ($IncludeOptional) {
+        foreach ($c in @($Manifest.candidates)) {
+            if ([string]$c.recommendation -ne 'Optional') { continue }
+            if ([string]$c.type -ne 'Latest CU') { continue }
+            $kb = [string]$c.kb
+            if ($kb -and -not $kbs.Contains($kb)) { $kbs.Add($kb) }
+        }
+    }
+    return @($kbs)
+}
+
+function Get-WinISOUpdatePackageOrder {
+    # SSUs first (they are prerequisites), then the remaining packages oldest
+    # declared level first, and packages that declare no level (.NET rollups) last
+    # so a cumulative update is never applied after something newer than it.
+    param([object[]]$Packages = @(), [string[]]$SsuKbs = @())
+    $ordered = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
+    foreach ($p in @($Packages | Where-Object { $SsuKbs -contains [string]$_.Kb })) { $ordered.Add($p) }
+    $rest = @($Packages | Where-Object { $SsuKbs -notcontains [string]$_.Kb } |
+        Sort-Object -Property @{ Expression = { if ([int]$_.Revision -gt 0) { [int]$_.Revision } else { [int]::MaxValue } } })
+    foreach ($p in $rest) { $ordered.Add($p) }
+    return $ordered.ToArray()
+}
+
 function Get-WinISOServicedLevel {
     # Level the output media carries: the record Phase 4 writes when the commit
     # ends, else the serviced WIM metadata, else the metadata of an earlier
@@ -261,8 +398,16 @@ function Get-WinISOServicedLevel {
                 }
                 if (-not $samePath -or ($recLen -gt 0 -and $recLen -ne $curLen)) {
                     $stale = $true
-                    Add-WinISOLogLine -Path $LogPath -Line ('State\SERVICED-LEVEL.json belongs to another source image; ignoring it for the name.')
+                    if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('State\SERVICED-LEVEL.json belongs to another source image; ignoring it for the name.') }
                 }
+            }
+            # A record with no applied package describes a run that changed
+            # nothing; 1.12.0 wrote one for a commit that applied no update, and
+            # it then kept naming every later build after the source revision.
+            $recordedKb = @(@(Get-WinISOObjectValue $doc 'applied_kb') | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            if (-not $stale -and $recordedKb.Count -eq 0) {
+                $stale = $true
+                if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('State\SERVICED-LEVEL.json records no applied package; ignoring it for the name.') }
             }
             if (-not $stale) {
                 $b = 0; $rv = 0
@@ -273,7 +418,7 @@ function Get-WinISOServicedLevel {
                 if ($res.Build -gt 0 -and $res.Revision -gt 0) { return [pscustomobject]$res }
             }
         }
-        catch { Add-WinISOLogLine -Path $LogPath -Line ('WARNING: State\SERVICED-LEVEL.json is unreadable: ' + $_.Exception.Message) }
+        catch { if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('WARNING: State\SERVICED-LEVEL.json is unreadable: ' + $_.Exception.Message) } }
     }
 
     $wim = Join-Path (Join-Path $full 'ExtractedISO\sources') 'install.wim'
@@ -1617,7 +1762,8 @@ function Invoke-WinISOUpdateDiscovery {
         [string]$Workspace = $script:DefaultWorkspace,
         [string]$SourceIso = '',
         [int]$Build = 0,
-        [string]$Architecture = ''
+        [string]$Architecture = '',
+        [switch]$IncludeOptional
     )
     $r = Get-WinISOResult -Phase 3 -Name 'Update discovery'
     $log = New-WinISOLogPath -Workspace $Workspace -Tag 'Phase3-UpdateDiscovery'
@@ -1691,18 +1837,14 @@ function Invoke-WinISOUpdateDiscovery {
             }
             foreach ($row in @($res.Rows)) {
                 if (-not $row.Kb) { continue }
-                $row | Add-Member -NotePropertyName 'SourceQuery' -NotePropertyValue ([string]$q.Type) -Force
                 $allRows.Add($row)
             }
         }
-        $byKb = @{}
-        foreach ($row in $allRows) {
-            if (-not $byKb.ContainsKey([string]$row.Kb)) { $byKb[[string]$row.Kb] = $row }
-        }
+        $pickedRows = @(Select-WinISOCatalogRow -Rows @($allRows) -Build $Build -VersionHint $verHint -Architecture $Architecture)
 
         $candidates = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
-        foreach ($kb in @($byKb.Keys)) {
-            $row = $byKb[$kb]
+        foreach ($row in $pickedRows) {
+            $kb = [string]$row.Kb
             $title = [string]$row.Title
             $isPreview = $title -match '(?i)preview'
             $titleArch = ''
@@ -1740,19 +1882,25 @@ function Invoke-WinISOUpdateDiscovery {
                 $verOk = $false
                 $verNote = 'title build level mismatch (' + $titleLevelBuild + ' vs ' + $Build + ')'
             }
-            $type = [string]$row.SourceQuery
+            $type = Get-WinISOUpdateType -Title $title
+            # A preview (D week) states a higher level than the same month's
+            # security release, so it is the newest build published for the image.
+            # It stays opt-in: it is not for production media.
+            $previewRecommendation = if ($IncludeOptional) { 'Optional' } else { 'Do not integrate' }
+            $previewReason = if ($IncludeOptional) { 'Preview (D-week) update, opted in with -IncludeOptional; its level is newer than the same month security update.' } else { 'Preview updates are not for production media; pass -IncludeOptional to integrate them.' }
             $recommendation = 'Optional'
             $reason = 'Unmatched candidate; review manually.'
             switch ($type) {
                 'SSU' {
-                    if ($archOk -and $offline -ne 'no' -and -not $isPreview) {
+                    if ($isPreview) { $recommendation = $previewRecommendation; $reason = $previewReason }
+                    elseif ($archOk -and $offline -ne 'no') {
                         $recommendation = 'Required'
                         $reason = 'Servicing Stack Updates are prerequisites for cumulative updates; integrate first, then verify not already contained at apply time.'
                     }
                     elseif (-not $archOk) { $recommendation = 'Not applicable'; $reason = $archNote }
                 }
                 'Latest CU' {
-                    if ($isPreview) { $recommendation = 'Do not integrate'; $reason = 'Preview updates are not for production media.' }
+                    if ($isPreview) { $recommendation = $previewRecommendation; $reason = $previewReason }
                     elseif ($archOk -and $offline -eq 'yes') {
                         $recommendation = 'Required'
                         $reason = 'Latest cumulative update matching the detected build; Phase 4 verifies contained-state before adding.'
@@ -1761,13 +1909,16 @@ function Invoke-WinISOUpdateDiscovery {
                     else { $recommendation = 'Not applicable'; $reason = $archNote }
                 }
                 '.NET CU' {
-                    if ($isPreview) { $recommendation = 'Do not integrate'; $reason = 'Preview updates are not for production media.' }
+                    if ($isPreview) { $recommendation = $previewRecommendation; $reason = $previewReason }
                     elseif ($archOk -and $offline -ne 'no') { $recommendation = 'Recommended'; $reason = '.NET Framework cumulative updates are optional but safe; verify applicability before adding.' }
                     else { $recommendation = 'Not applicable'; $reason = $archNote }
                 }
                 'Setup & Dynamic Updates' {
-                    if ($isPreview) { $recommendation = 'Do not integrate'; $reason = 'Preview updates are not for production media.' }
-                    elseif ($archOk -and $offline -ne 'no') { $recommendation = 'Recommended'; $reason = 'Dynamic Updates refresh setup/boot media; applies to servicing boot.wim/setup paths only.' }
+                    # These patch boot.wim / WinRE, not the install image Phase 4
+                    # services. Recommending them would make Phase 4 try them on
+                    # install.wim, where they do not apply.
+                    if ($isPreview) { $recommendation = $previewRecommendation; $reason = $previewReason }
+                    elseif ($archOk -and $offline -ne 'no') { $recommendation = 'Optional'; $reason = 'Dynamic Updates refresh setup/boot media only; Phase 4 services install.wim, so these are not applied automatically.' }
                     else { $recommendation = 'Not applicable'; $reason = $archNote }
                 }
             }
@@ -1966,7 +2117,8 @@ function Invoke-WinISOServiceImage {
         [int[]]$ImageIndexes = @(),
         [switch]$RunCleanup,
         [switch]$ResetBase,
-        [switch]$RequireAllUpdates
+        [switch]$RequireAllUpdates,
+        [switch]$IncludeOptional
     )
     $r = Get-WinISOResult -Phase 4 -Name 'Image servicing'
     $log = New-WinISOLogPath -Workspace $Workspace -Tag 'Phase4-ImageServicing'
@@ -1990,15 +2142,7 @@ function Invoke-WinISOServiceImage {
         if (Test-Path -LiteralPath $manifestPath) {
             try { $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $manifest = $null }
         }
-        $kbsToAdd = @()
-        if ($manifest) {
-            foreach ($b in @('Required', 'Recommended')) {
-                $bk = $manifest.buckets.$b
-                if ($bk) {
-                    foreach ($k in @($bk)) { if ($kbsToAdd -notcontains [string]$k) { $kbsToAdd += [string]$k } }
-                }
-            }
-        }
+        $kbsToAdd = @(Select-WinISOUpdatePackages -Manifest $manifest -IncludeOptional:$IncludeOptional)
         $driversRequested = ($DriversPath -ne '' -and (Test-Path -LiteralPath $DriversPath -PathType Container))
         if ($kbsToAdd.Count -eq 0 -and -not $driversRequested) {
             $r.Status = 'Skipped'
@@ -2006,6 +2150,18 @@ function Invoke-WinISOServiceImage {
             $r.Summary = $r.Reason
             Add-WinISOLogLine -Path $log -Line ('SKIPPED: ' + $r.Reason)
             return $r
+        }
+
+        # Declared level per KB, read once: used to order the packages and to drop
+        # a superseded cumulative update.
+        $declaredRevisions = @{}
+        if ($manifest) {
+            foreach ($c in @($manifest.candidates)) {
+                $candidateKb = [string]$c.kb
+                if (-not $candidateKb) { continue }
+                $candidateLevel = Get-WinISOUpdateLevelFromTitle -Title ([string]$c.title)
+                if ([int]$candidateLevel.Revision -gt [int]$declaredRevisions[$candidateKb]) { $declaredRevisions[$candidateKb] = [int]$candidateLevel.Revision }
+            }
         }
 
         # Locate package files under Updates\ (toolchain never downloads).
@@ -2021,7 +2177,7 @@ function Invoke-WinISOServiceImage {
                 else { $r.Steps.Add('Skipped ' + $kb + ': no package file under Updates\ (tolerant run; -RequireAllUpdates fails instead).') }
                 continue
             }
-            $pkgFiles.Add([pscustomobject]@{ Kb = [string]$kb; Path = [string]$matches[0].FullName })
+            $pkgFiles.Add([pscustomobject]@{ Kb = [string]$kb; Path = [string]$matches[0].FullName; Revision = [int]$declaredRevisions[[string]$kb] })
         }
         if ($pkgFiles.Count -eq 0) {
             if ($RequireAllUpdates) {
@@ -2038,6 +2194,21 @@ function Invoke-WinISOServiceImage {
                 return $r
             }
             $r.Steps.Add('No selected update has a package file under Updates\; the run continues with the requested drivers only.')
+        }
+
+        # Two cumulative updates for one build never go on together: keep only
+        # the newest level that actually has a package file.
+        if ($manifest -and $pkgFiles.Count -gt 1) {
+            $collapse = Select-WinISONewestCumulativeUpdate -Candidates @($manifest.candidates) -Kbs @($pkgFiles | ForEach-Object { [string]$_.Kb })
+            if (@($collapse.Dropped).Count -gt 0) {
+                $keepKbs = @($collapse.Kbs)
+                $keptFiles = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
+                foreach ($p in $pkgFiles) { if ($keepKbs -contains [string]$p.Kb) { $keptFiles.Add($p) } }
+                $pkgFiles = $keptFiles
+                $note = 'Superseded cumulative update(s) skipped: ' + (@($collapse.Dropped) -join ', ') + '. Only the newest level for the build is applied.'
+                $r.Steps.Add($note)
+                Add-WinISOLogLine -Path $log -Line $note
+            }
         }
 
         # Copy the WIM(s) out of the source (source remains untouched).
@@ -2171,7 +2342,7 @@ function Invoke-WinISOServiceImage {
                 if ($c.type -eq 'SSU') { $ssuKbs += [string]$c.kb }
             }
         }
-        $pkgOrder = @($pkgFiles | Where-Object { $ssuKbs -contains $_.Kb }) + @($pkgFiles | Where-Object { $ssuKbs -notcontains $_.Kb })
+        $pkgOrder = @(Get-WinISOUpdatePackageOrder -Packages @($pkgFiles) -SsuKbs @($ssuKbs))
 
         $imageResults = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
         foreach ($idx in $targetIndexes) {
@@ -2296,6 +2467,10 @@ function Invoke-WinISOServiceImage {
                     $u = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $mountDir), '/Discard') -TimeoutSeconds 2400 -LogPath $log
                     $mounted = $false
                     $img.Errors.Add('Mount discarded (not committed) because this image had errors.')
+                    # Record the failed image before leaving the loop: a bare
+                    # `continue` skips the Add below, and the phase then reports
+                    # "nothing was applied" instead of "servicing failed".
+                    $imageResults.Add([pscustomobject]$img)
                     continue
                 }
                 $u = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $mountDir), '/Commit') -TimeoutSeconds 2400 -LogPath $log
@@ -2363,7 +2538,17 @@ function Invoke-WinISOServiceImage {
         $r.Artifacts['servicing-results.txt'] = $resultsTxtPath
         $r.Steps.Add('Wrote ' + $resultsPath + ' and ' + $resultsTxtPath)
 
-        if ($r.Status -eq 'Succeeded') {
+        # How much actually changed. A run that selected updates but found no
+        # package file for any of them must not write a "serviced level" record
+        # (that is how the output ISO kept the source revision and its name).
+        $appliedPackages = 0
+        $addedDrivers = 0
+        foreach ($imgDone in @($imageResults)) {
+            foreach ($u in @($imgDone.Updates)) { if (Test-WinISOUpdateApplied ([string]$u.Result)) { $appliedPackages++ } }
+            $addedDrivers += [int]$imgDone.DriversAdded
+        }
+
+        if ($r.Status -eq 'Succeeded' -and $appliedPackages -gt 0) {
             $postBuild = '0'; $postSp = '0'
             $wimInfo = Get-WinISOWimInfo -WimPath $installWim -LogPath $log
             if ($wimInfo.ExitCode -eq 0 -and $wimInfo.Indexes.Count -gt 0) {
@@ -2433,9 +2618,19 @@ function Invoke-WinISOServiceImage {
             foreach ($img in @($imageResults)) { foreach ($e in @($img.Errors)) { $r.Errors.Add('Index ' + $img.Index + ': ' + $e) } }
             if (-not $verified) { $r.Errors.Add('Post-servicing WIM verification failed.') }
         }
+        elseif ($appliedPackages -eq 0 -and $addedDrivers -eq 0) {
+            # Committing an unchanged image is not a success: it hides a selection
+            # whose package files are missing and produces an ISO that still
+            # carries the source revision.
+            $r.Status = 'Skipped'
+            $r.Reason = 'Nothing was applied: no selected update had a package file under Updates\ and no driver package was added. The image is unchanged.'
+            if (@($kbsToAdd).Count -gt 0) { $r.Reason += ' Selected update(s): ' + (@($kbsToAdd) -join ', ') + '.' }
+            $r.Summary = $r.Reason
+            Add-WinISOLogLine -Path $log -Line ('SKIPPED: ' + $r.Reason)
+        }
         else {
             $r.Status = 'Succeeded'
-            $r.Summary = 'Servicing succeeded for index(es) ' + ($targetIndexes -join ', ') + '; WIM verified after commit.'
+            $r.Summary = 'Servicing succeeded for index(es) ' + ($targetIndexes -join ', ') + ': ' + $appliedPackages + ' package(s) applied, ' + $addedDrivers + ' driver package(s) added; WIM verified after commit.'
         }
         $r.DurationSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
         return $r
@@ -2748,17 +2943,7 @@ function Copy-WinISOFullMedia {
         if (-not (Test-Path -LiteralPath $DestDir)) { [void](New-Item -ItemType Directory -Path $DestDir -Force) }
         $before = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
         $mountedIso = Mount-DiskImage -ImagePath $SourceIso -PassThru -ErrorAction Stop
-        $letter = ''
-        for ($attempt = 0; $attempt -lt 120; $attempt++) {
-            Start-Sleep -Milliseconds 500
-            $after = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
-            $newLetters = @($after | Where-Object { $before -notcontains $_ })
-            foreach ($l in $newLetters) {
-                if (Test-Path -LiteralPath ($l + ':\sources\boot.wim')) { $letter = $l; break }
-            }
-            if (-not $letter -and $newLetters.Count -gt 0) { $letter = $newLetters[0] }
-            if ($letter) { break }
-        }
+        $letter = Get-WinISOAttachedIsoLetter -ImagePath $SourceIso -Before $before
         if (-not $letter) { return @{ Ok = $false; Error = 'ISO attached but no drive letter was assigned.' } }
         if ($PreserveServicedImage) {
             $destSources = Join-Path $DestDir 'sources'
@@ -2793,6 +2978,32 @@ function Copy-WinISOFullMedia {
             try { Dismount-DiskImage -ImagePath $SourceIso -ErrorAction SilentlyContinue | Out-Null } catch { }
         }
     }
+}
+
+function Get-WinISOAttachedIsoLetter {
+    # Drive letter an attached ISO received. $Before must be the letter list taken
+    # BEFORE Mount-DiskImage: comparing the drive list after the mount with a list
+    # also taken after it can only ever be empty, which used to fail validation
+    # with the misleading "no drive letter assigned".
+    param(
+        [Parameter(Mandatory)][string]$ImagePath,
+        [string[]]$Before = @(),
+        [int]$TimeoutSeconds = 60
+    )
+    $attempts = [math]::Max(1, $TimeoutSeconds * 2)
+    for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
+        $vol = $null
+        try { $vol = Get-DiskImage -ImagePath $ImagePath -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue } catch { $vol = $null }
+        if ($vol -and $vol.DriveLetter) { return [string]$vol.DriveLetter }
+        $now = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
+        $newLetters = @($now | Where-Object { $Before -notcontains $_ })
+        foreach ($l in $newLetters) {
+            if (Test-Path -LiteralPath ($l + ':\sources\boot.wim')) { return $l }
+        }
+        if ($newLetters.Count -gt 0) { return [string]$newLetters[0] }
+        Start-Sleep -Milliseconds 500
+    }
+    return ''
 }
 
 function Invoke-WinISORebuildMedia {
@@ -3046,18 +3257,14 @@ function Invoke-WinISORebuildMedia {
         # Verify the built ISO: attach read-only and check core structure.
         $attach = $null
         try {
-            $attach = Mount-DiskImage -ImagePath $isoPath -PassThru -ErrorAction Stop
             $before = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
-            $after = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
-            $newLetters = @($after | Where-Object { $before -notcontains $_ })
-            $letter = ''
-            foreach ($l in $newLetters) {
-                if (Test-Path -LiteralPath ($l + ':\sources\boot.wim')) { $letter = $l; break }
-            }
-            if (-not $letter -and $newLetters.Count -gt 0) { $letter = $newLetters[0] }
+            $attach = Mount-DiskImage -ImagePath $isoPath -PassThru -ErrorAction Stop
+            $letter = Get-WinISOAttachedIsoLetter -ImagePath $isoPath -Before $before
             if ($letter) {
                 $okBoot = Test-Path -LiteralPath ($letter + ':\sources\boot.wim')
-                $okInstall = Test-Path -LiteralPath ($letter + ':\sources\install.wim') -or (Test-Path -LiteralPath ($letter + ':\sources\install.esd'))
+                # Parenthesise each Test-Path: without the parentheses PowerShell
+                # parses "-or" as a parameter of the command, not an operator.
+                $okInstall = (Test-Path -LiteralPath ($letter + ':\sources\install.wim')) -or (Test-Path -LiteralPath ($letter + ':\sources\install.esd'))
                 $okBios = Test-Path -LiteralPath ($letter + ':\boot\etfsboot.com')
                 $okUefi = Test-Path -LiteralPath ($letter + ':\efi\microsoft\boot\efisys.bin')
                 $r.Steps.Add('Built ISO structure check: boot.wim=' + $okBoot + ' install.wim/esd=' + $okInstall + ' etfsboot.com=' + $okBios + ' efisys.bin=' + $okUefi)
@@ -3204,14 +3411,9 @@ function Invoke-WinISOValidate {
             $checks.Add([pscustomobject]@{ Check = 'ISO SHA-256 computed'; Result = 'PASS'; Detail = $hash })
 
             # Attach read-only and validate boot structure.
-            $attach = Mount-DiskImage -ImagePath $iso.FullName -PassThru -ErrorAction Stop
             $before = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
-            $after = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
-            $newLetters = @($after | Where-Object { $before -notcontains $_ })
-            foreach ($l in $newLetters) {
-                if (Test-Path -LiteralPath ($l + ':\sources\boot.wim')) { $letter = $l; break }
-            }
-            if (-not $letter -and $newLetters.Count -gt 0) { $letter = $newLetters[0] }
+            $attach = Mount-DiskImage -ImagePath $iso.FullName -PassThru -ErrorAction Stop
+            $letter = Get-WinISOAttachedIsoLetter -ImagePath $iso.FullName -Before $before
             if ($letter) {
                 $checkPairs = @(
                     @{ Check = 'BIOS boot manager (bootmgr)'; Path = 'bootmgr' },
