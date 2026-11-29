@@ -337,6 +337,16 @@ function Test-WinISOPackageContainer {
     return [pscustomobject]$res
 }
 
+# The architecture a package targets, read from the catalog's file name
+# ("-x64_", "-arm64_", "-x64-ndp481"). A name that carries none returns '',
+# which callers must treat as unknown rather than as a mismatch.
+function Get-WinISOPackageArchitecture {
+    param([string]$Name = '')
+    $m = [regex]::Match(([string]$Name).ToLowerInvariant(), '-(arm64|x64|x86)[._-]')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
 # Parses the output of
 #   DISM /English /Get-PackageInfo /PackagePath:<file.msu>
 # which reads the package metadata without mounting an image. Only the fields
@@ -349,7 +359,9 @@ function ConvertFrom-WinISOPackageInfoText {
     foreach ($raw in (([string]$Text) -split "`r?`n")) {
         $line = $raw.Trim()
         if ($line -match '(?i)^Package Identity\s*:\s*(.+)$') { $identity = $Matches[1].Trim(); continue }
-        if ($line -match '(?i)^Version\s*:\s*(\S+)$') { $version = $Matches[1].Trim(); continue }
+        # The package line is "Version : 10.0.22621.4317"; the DISM banner
+        # ("Version: 10.0.26100.10068") has no space and is skipped.
+        if ($line -match '(?i)^Version\s+:\s*(\S+)$') { $version = $Matches[1].Trim(); continue }
         if ($line -match '(?i)^Applicable\s*:\s*(\S+)$') { $applicable = $Matches[1].Trim(); continue }
     }
     $build = 0

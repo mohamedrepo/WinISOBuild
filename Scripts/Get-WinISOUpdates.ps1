@@ -828,7 +828,7 @@ foreach ($c in $toProcess) {
         if (-not $saved.Ok) {
             Write-Host ('  not usable: ' + $saved.Detail)
             $hashFailures += $name
-            $manifestFiles.Add([pscustomobject]@{ kb = [string]$c.Kb; kind = [string]$c.Kind; missed_state = [string]$c.MissedState; url = $u; file = $name; bytes = [long]$saved.Bytes; catalog_bytes = 0; size_match = $false; catalog_sha1 = $catalogSha1; catalog_sha256 = $catalogSha256; hash_match = $false; digest = [string]$saved.Detail; sha256 = [string]$saved.Sha256 })
+            $manifestFiles.Add([pscustomobject]@{ kb = [string]$c.Kb; kind = [string]$c.Kind; missed_state = [string]$c.MissedState; url = $u; file = $name; bytes = [long]$saved.Bytes; kb_bytes = [long]0; catalog_bytes = 0; size_match = $false; payload_ok = $false; payload_detail = 'not checked: the download failed its digest'; catalog_sha1 = $catalogSha1; catalog_sha256 = $catalogSha256; hash_match = $false; digest = [string]$saved.Detail; sha256 = [string]$saved.Sha256 })
             continue
         }
         $actualBytes = [long]$saved.Bytes
@@ -944,7 +944,13 @@ if (Test-Path -LiteralPath $updateManifestPath) {
     catch { Write-Host ('WARNING: could not record the downloads in ' + $updateManifestPath + ': ' + $_.Exception.Message) }
 }
 Write-Host ''
-Write-Host ('Downloaded/verified ' + @($manifestFiles).Count + ' package file(s), ' + (@($manifestFiles | Where-Object { $_.hash_match }).Count) + ' with a matching catalog digest.')
+$usableCount = @($manifestFiles | Where-Object { $_.hash_match -and $_.payload_ok -and $_.size_match }).Count
+Write-Host ('Downloaded/verified ' + @($manifestFiles).Count + ' package file(s), ' + (@($manifestFiles | Where-Object { $_.hash_match }).Count) + ' with a matching catalog digest, ' + $usableCount + ' usable.')
+# One verdict line, so a run that ends in failure never reads as success.
+if (@($unusable).Count -gt 0 -or @($sizeFailures).Count -gt 0 -or @($hashFailures).Count -gt 0) {
+    Write-Host 'DL-VERDICT FAILED: the download is not serviceable; see DL-UNUSABLE / DL-SIZE MISMATCH / DL-VERIFY FAILED above.'
+}
+else { Write-Host 'DL-VERDICT OK: every file is a CAB/MSU, matches its digest, and the set matches the catalog size.' }
 Write-Host ('Manifest: ' + $manifestPath)
 # A size mismatch is fatal: exit non-zero so the caller (GUI or orchestrator)
 # stops instead of servicing an image with a set the catalog never published.

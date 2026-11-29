@@ -81,12 +81,14 @@ function Get-TaskDismLevel {
     param([string]$Text)
     $build = 0
     $revision = 0
-    $m = [regex]::Match([string]$Text, '(?im)^\s*Version\s*:\s*10\.0\.(\d+)')
+    # "Version : 10.0.26300" is the image; the DISM banner ("Version:
+    # 10.0.26100.10068") has no space before the colon and must not match.
+    $m = [regex]::Match([string]$Text, '(?im)^\s*Version\s+:\s*10\.0\.(\d+)')
     if ($m.Success) { $build = [int]$m.Groups[1].Value }
     $m2 = [regex]::Match([string]$Text, '(?im)^\s*ServicePack Build\s*:\s*(\d+)')
     if ($m2.Success) { $revision = [int]$m2.Groups[1].Value }
     if ($revision -eq 0) {
-        $m3 = [regex]::Match([string]$Text, '(?im)^\s*Version\s*:\s*10\.0\.\d+\.(\d+)')
+        $m3 = [regex]::Match([string]$Text, '(?im)^\s*Version\s+:\s*10\.0\.\d+\.(\d+)')
         if ($m3.Success) { $revision = [int]$m3.Groups[1].Value }
     }
     return @{ Build = $build; Revision = $revision }

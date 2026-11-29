@@ -76,6 +76,20 @@ Consequence: `Add-Package` reports `0x80070570` after the whole mount, and the
 image cannot reach 26300.10075 from these files. The tool now says so up front
 instead of after twelve minutes.
 
+## Which file gets applied
+
+Phase 4 applies the file the download recorded for each KB (`file` in
+`Reports\UPDATE-MANIFEST.json`) and falls back to a name search only when the
+manifest predates that field. If two files match a KB, or the recorded file is
+gone, the run reports it and refuses to choose — it no longer takes whichever
+`Get-ChildItem` enumerated first. Expanded payloads (`Updates\_expanded\`) and
+quarantined copies are ignored: neither is the file that was verified.
+
+A package named for another architecture (`-arm64_` on an x64 image) is refused
+before it reaches DISM. `Get-WinISOPackageArchitecture` reads it from the file
+name and returns nothing when the name carries none, so an unknown name is
+never treated as a mismatch.
+
 ## Guards that catch this
 
 `Test-WinISOPackageContainer` (in `WinISOIntegrity.psm1`) reads the first bytes

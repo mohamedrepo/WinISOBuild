@@ -136,11 +136,13 @@ function Invoke-SelfTest {
         # 5. package info parsing and the already-applied rule
         $infoText = @'
 Deployment Image Servicing and Management tool
+Version: 10.0.26100.10068
 
 Package information:
 
 Package Identity : Package_for_RollupFix~31bf3856ad364e35~amd64~~22621.4317.1.11
 State : Not Present
+Version : 10.0.22621.4317
 Release Type : Security Update
 
 Applicable : Yes
@@ -149,6 +151,9 @@ Applicable : Yes
         if ($info.Kind -ne 'lcu') { $problems += ('package kind parsing returned ' + $info.Kind) }
         if ($info.Build -ne 22621 -or $info.Revision -ne 4317) { $problems += ('package level parsing returned ' + $info.Build + '.' + $info.Revision) }
         if ($info.Applicable -ne 'Yes') { $problems += 'package applicability was not parsed' }
+        # DISM's own banner has no space before its colon; reading it instead of
+        # the package line is how a 26300 image once reported 26100.
+        if ($info.Version -ne '10.0.22621.4317') { $problems += ('the DISM banner was read as the package version: ' + $info.Version) }
         if (-not (Test-WinISOPackageAlreadyInImage -Kind 'lcu' -PackageBuild 22621 -PackageRevision 4317 -ImageBuild 22621 -ImageRevision 4400)) { $problems += 'an already-superseded LCU was not detected' }
         if (Test-WinISOPackageAlreadyInImage -Kind 'lcu' -PackageBuild 22621 -PackageRevision 4317 -ImageBuild 22621 -ImageRevision 4000) { $problems += 'an LCU newer than the image was reported as present' }
         if (Test-WinISOPackageAlreadyInImage -Kind 'netfx' -PackageBuild 22621 -PackageRevision 4317 -ImageBuild 22621 -ImageRevision 9999) { $problems += 'the .NET rollup must not be judged by image level' }
@@ -169,6 +174,13 @@ Applicable : Yes
         if ($wimCheck.Ok) { $problems += 'the container guard accepted a WIM payload' }
         elseif ($wimCheck.Detail -notmatch 'MSWIM') { $problems += 'the WIM rejection did not name MSWIM' }
         if ((Test-WinISOPackageContainer -Path (Join-Path $tmp 'no-such.msu')).Ok) { $problems += 'the container guard accepted a missing file' }
+
+        # 5c. package architecture, read from the catalog file name.
+        if ((Get-WinISOPackageArchitecture -Name 'windows11.0-kb5132057-x64_ed1098ec.msu') -ne 'x64') { $problems += 'the x64 architecture was not read from a package name' }
+        if ((Get-WinISOPackageArchitecture -Name 'windows11.0-kb5132057-arm64_77d04bae.msu') -ne 'arm64') { $problems += 'the arm64 architecture was not read from a package name' }
+        if ((Get-WinISOPackageArchitecture -Name 'windows11.0-kb5126052-x64-ndp481_082cfd58.msu') -ne 'x64') { $problems += 'the architecture of a .NET package was not read' }
+        if ((Get-WinISOPackageArchitecture -Name 'Windows11.0-KB5001-x64.cab') -ne 'x64') { $problems += 'the architecture was not read case-insensitively' }
+        if ((Get-WinISOPackageArchitecture -Name 'package.cab') -ne '') { $problems += 'a name with no architecture was not reported as unknown' }
 
         # 6. unattend validation, using the real generator
         $gen = Join-Path $PSScriptRoot 'New-UnattendXml.ps1'
@@ -232,7 +244,7 @@ Applicable : Yes
         foreach ($p in $problems) { Write-Host ('  - ' + $p) }
         exit 2
     }
-    Write-Host 'SELFTEST OK: MD5/SHA256 hashing, sidecar parsing, manifest payload verification, package container guard, package ordering and already-applied rules, unattend validation, profile round-trip, ADK guidance, media manifest verification, answer-file secret audit.'
+    Write-Host 'SELFTEST OK: MD5/SHA256 hashing, sidecar parsing, manifest payload verification, package container guard, package architecture, package ordering and already-applied rules, unattend validation, profile round-trip, ADK guidance, media manifest verification, answer-file secret audit.'
     exit 0
 }
 

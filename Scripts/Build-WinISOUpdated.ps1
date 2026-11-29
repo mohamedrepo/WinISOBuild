@@ -220,7 +220,9 @@ function ConvertFrom-DismImageInfo {
 function Get-DismLevel {
     param([string]$Text)
     $b = 0; $r = 0
-    $m = [regex]::Match($Text, '(?im)^\s*Version\s*:\s*10\.0\.(\d+)')
+    # Requires the space before the colon: that is the image line, not the
+    # DISM banner ("Version: 10.0.26100.10068").
+    $m = [regex]::Match($Text, '(?im)^\s*Version\s+:\s*10\.0\.(\d+)')
     if ($m.Success) { $b = [int]$m.Groups[1].Value }
     $m2 = [regex]::Match($Text, '(?im)^\s*ServicePack Build\s*:\s*(\d+)')
     if ($m2.Success) { $r = [int]$m2.Groups[1].Value }

@@ -2107,6 +2107,62 @@ function Expand-WinISOMsuToCab {
     return $cab.FullName
 }
 
+# Chooses the package file for each requested KB. The file the download
+# recorded wins, so a stray copy under Updates\ can never be substituted; a name
+# search is only the fallback for a manifest written before downloads were
+# stamped. Two candidates, or a package built for another architecture, are
+# reported instead of resolved by guessing.
+function Resolve-WinISOPackageFiles {
+    param(
+        [string]$UpdatesDir = '',
+        [string[]]$Kbs = @(),
+        [hashtable]$RecordedFiles = @{},
+        [hashtable]$Revisions = @{},
+        [string]$ImageArchitecture = '',
+        [switch]$RequireAll
+    )
+    $files = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
+    $missing = New-Object 'System.Collections.Generic.List[string]'
+    $problems = New-Object 'System.Collections.Generic.List[string]'
+    $steps = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($kb in $Kbs) {
+        $recorded = [string]$RecordedFiles[([string]$kb).ToUpperInvariant()]
+        $found = @()
+        if ($recorded) {
+            $found = @(Get-ChildItem -LiteralPath $UpdatesDir -Recurse -File -Filter $recorded -ErrorAction SilentlyContinue)
+            if ($found.Count -eq 0) {
+                $missing.Add([string]$kb)
+                $problems.Add('The download recorded ' + $recorded + ' for ' + $kb + ', but that file is not under Updates\. Re-download it instead of substituting another package.')
+                continue
+            }
+        }
+        else {
+            $found = @(Get-ChildItem -LiteralPath $UpdatesDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match ('(?i)' + [regex]::Escape([string]$kb) + '.*\.(msu|cab)$') })
+        }
+        # Expanded payloads and quarantined copies are derived artifacts, never
+        # packages to apply, so they do not take part in the choice.
+        $found = @($found | Where-Object { $_.FullName -notmatch '\\(_expanded|Quarantine)\\' })
+        if ($found.Count -eq 0) {
+            $missing.Add([string]$kb)
+            if ($RequireAll) { $problems.Add('No .msu/.cab package file found under Updates\ for ' + $kb + '. Download it manually (the toolchain never downloads) or remove it from the manifest.') }
+            else { $steps.Add('Skipped ' + $kb + ': no package file under Updates\ (tolerant run; -RequireAllUpdates fails instead).') }
+            continue
+        }
+        if ($found.Count -gt 1) {
+            $names = (@($found | ForEach-Object { $_.Name }) | Sort-Object) -join ', '
+            $problems.Add('Several package files match ' + $kb + ' under Updates\: ' + $names + '. Move all but one out of Updates\, or record the intended file as "file" for that KB in Reports\UPDATE-MANIFEST.json; refusing to guess which one to apply.')
+            continue
+        }
+        $pkgArch = Get-WinISOPackageArchitecture -Name $found[0].Name
+        if ($ImageArchitecture -and $pkgArch -and $pkgArch -ne $ImageArchitecture) {
+            $problems.Add($found[0].Name + ' is a ' + $pkgArch + ' package but the image is ' + $ImageArchitecture + '; refusing to apply it.')
+            continue
+        }
+        $files.Add([pscustomobject]@{ Kb = [string]$kb; Path = [string]$found[0].FullName; Revision = [int]$Revisions[[string]$kb] })
+    }
+    return [pscustomobject]@{ Files = @($files); Missing = @($missing); Problems = @($problems); Steps = @($steps) }
+}
+
 function Invoke-WinISOServiceImage {
     [CmdletBinding()]
     param(
@@ -2166,19 +2222,32 @@ function Invoke-WinISOServiceImage {
 
         # Locate package files under Updates\ (toolchain never downloads).
         $updatesDir = Join-Path $full 'Updates'
+        $recordedFiles = @{}
+        if ($manifest) {
+            foreach ($c in @($manifest.candidates)) {
+                if (-not $c.kb) { continue }
+                if ($c.PSObject.Properties['file'] -and $c.file) { $recordedFiles[([string]$c.kb).ToUpperInvariant()] = [string]$c.file }
+            }
+        }
+        $imageArch = ''
+        if ($manifest -and $manifest.PSObject.Properties['architecture']) { $imageArch = [string]$manifest.architecture }
+        if (-not $imageArch) {
+            $inventoryPath = Join-Path $full 'Reports\ISO-INVENTORY.json'
+            if (Test-Path -LiteralPath $inventoryPath) {
+                try { $imageArch = [string]((Get-Content -LiteralPath $inventoryPath -Raw -Encoding UTF8 | ConvertFrom-Json).detected.architecture) }
+                catch { $imageArch = '' }
+            }
+        }
+        $resolution = Resolve-WinISOPackageFiles -UpdatesDir $updatesDir -Kbs @($kbsToAdd) -RecordedFiles $recordedFiles -Revisions $declaredRevisions -ImageArchitecture $imageArch -RequireAll:$RequireAllUpdates
+        foreach ($p in @($resolution.Problems)) {
+            $r.Errors.Add([string]$p)
+            Add-WinISOLogLine -Path $log -Line ('Package: ' + [string]$p)
+        }
+        foreach ($s in @($resolution.Steps)) { $r.Steps.Add([string]$s) }
         $pkgFiles = New-Object 'System.Collections.Generic.List[System.Management.Automation.PSObject]'
         $missingKbs = New-Object 'System.Collections.Generic.List[string]'
-        foreach ($kb in $kbsToAdd) {
-            $matches = @(Get-ChildItem -LiteralPath $updatesDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match ('(?i)' + [regex]::Escape($kb) + '.*\.(msu|cab)$') })
-            if ($matches.Count -eq 0) {
-                $missingKbs.Add($kb)
-                $note = 'No .msu/.cab package file found under Updates\ for ' + $kb + '. Download it manually (the toolchain never downloads) or remove it from the manifest.'
-                if ($RequireAllUpdates) { $r.Errors.Add($note) }
-                else { $r.Steps.Add('Skipped ' + $kb + ': no package file under Updates\ (tolerant run; -RequireAllUpdates fails instead).') }
-                continue
-            }
-            $pkgFiles.Add([pscustomobject]@{ Kb = [string]$kb; Path = [string]$matches[0].FullName; Revision = [int]$declaredRevisions[[string]$kb] })
-        }
+        foreach ($f in @($resolution.Files)) { $pkgFiles.Add($f) }
+        foreach ($kb in @($resolution.Missing)) { $missingKbs.Add([string]$kb) }
         if ($pkgFiles.Count -eq 0) {
             if ($RequireAllUpdates) {
                 $r.Status = 'Failed'
@@ -3135,7 +3204,10 @@ function Invoke-WinISORebuildMedia {
                 if (Test-Path -LiteralPath $wimProbe) {
                     $gi = Invoke-WinISODism -Arguments @('/English', '/Get-ImageInfo', ('/ImageFile:' + $wimProbe), '/Index:1') -TimeoutSeconds 300 -LogPath $log
                     if ($gi.ExitCode -eq 0) {
-                        $mb = [regex]::Match($gi.Output, '(?im)^\s*Version\s*:\s*10\.0\.(\d+)')
+                        # "Version : 10.0.26300" is the image; DISM's own banner
+                        # ("Version: 10.0.26100.10068") has no space before the
+                        # colon, so requiring one keeps the tool version out.
+                        $mb = [regex]::Match($gi.Output, '(?im)^\s*Version\s+:\s*10\.0\.(\d+)')
                         $mr = [regex]::Match($gi.Output, '(?im)^\s*ServicePack Build\s*:\s*(\d+)')
                         if ($mb.Success) {
                             $level = $mb.Groups[1].Value
@@ -3291,7 +3363,9 @@ function Invoke-WinISORebuildMedia {
                     $isoInfo = Invoke-WinISODism -Arguments @('/English', '/Get-ImageInfo', ('/ImageFile:' + $isoInstall), '/Index:1') -TimeoutSeconds 900 -LogPath $log
                     $isoBuild = 0
                     if ($isoInfo.ExitCode -eq 0) {
-                        $mIsoBuild = [regex]::Match([string]$isoInfo.Output, '(?im)^\s*Version\s*:\s*10\.0\.(\d+)')
+                        # Same rule as above: only the image line has a space
+                        # before the colon, and only it carries the image build.
+                        $mIsoBuild = [regex]::Match([string]$isoInfo.Output, '(?im)^\s*Version\s+:\s*10\.0\.(\d+)')
                         if ($mIsoBuild.Success) { $isoBuild = [int]$mIsoBuild.Groups[1].Value }
                     }
                     if ($isoBuild -le 0) {

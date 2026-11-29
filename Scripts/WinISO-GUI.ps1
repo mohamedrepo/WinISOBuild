@@ -182,7 +182,8 @@ function ConvertTo-GuiChildArgument {
 function Start-GuiChild {
     param(
         [Parameter(Mandatory)][string[]]$Arguments,
-        [Parameter(Mandatory)][string]$LogDir
+        [Parameter(Mandatory)][string]$LogDir,
+        [string]$Kind = 'run'
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
@@ -201,6 +202,7 @@ function Start-GuiChild {
     $script:ShownOut = 0
     $script:ShownErr = 0
     $script:Finished = $false
+    $script:ChildKind = $Kind
     $script:RunStartedUtc = [DateTime]::UtcNow
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $psi
@@ -763,7 +765,7 @@ function Start-BuildRun {
     Add-Log ('[gui] running: powershell ' + ($buildArgs -join ' '))
     if ($Resume) { $lblStatus.Text = 'Resuming the build ...' } else { $lblStatus.Text = 'Building ...' }
     $btnStop.Enabled = $true
-    $script:Child = Start-GuiChild -Arguments $buildArgs -LogDir $logDir
+    $script:Child = Start-GuiChild -Arguments $buildArgs -LogDir $logDir -Kind 'build'
     $script:TailTimer.Start()
 }
 
@@ -1055,7 +1057,7 @@ function Search-DownloadUpdates {
     try { $progUp.Style = 'Continuous' } catch { } $progUp.Value = 0; $progUp.Visible = $true
     $lblUpProg.Text = 'Starting update search...'
     $script:DlTotalMb = 0; $script:DlDoneMb = 0; $script:DlCurrentName = ''
-    $script:Child = Start-GuiChild -Arguments $a -LogDir $logDir
+    $script:Child = Start-GuiChild -Arguments $a -LogDir $logDir -Kind 'download'
     $script:TailTimer.Start()
 }
 
@@ -1940,6 +1942,10 @@ $script:TailTimer.Add_Tick({
         if ($script:Child.ExitCode -eq 3) {
             Add-Log '[gui] stopped at a stage boundary on request; the running stage finished and unmounted, so no image is left mounted. Resume build continues from the checkpoint.'
             $lblStatus.Text = 'Stopped at a stage boundary (resumable)'
+        }
+        elseif ($script:ChildKind -eq 'download' -and $script:Child.ExitCode -ne 0) {
+            Add-Log '[gui] the downloader refused one or more files (see DL-UNUSABLE / DL-SIZE MISMATCH above). Those packages cannot be applied; fix or remove them before running the build.'
+            $lblStatus.Text = 'Download failed (exit ' + $script:Child.ExitCode + ')'
         }
         else {
             $lblStatus.Text = ('Finished (exit ' + $script:Child.ExitCode + ')')

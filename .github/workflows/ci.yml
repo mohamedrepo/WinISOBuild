@@ -1,21 +1,25 @@
 # Continuous integration for the WinISOBuild toolchain.
 #
-# Three independent gates on every push and pull request:
-#   1. validate   - Validate-WinISO.ps1 (parse + headless GUI wiring)
-#   2. lint       - PSScriptAnalyzer with PSScriptAnalyzerSettings.psd1
-#   3. pester     - the Pester suite under Scripts\Tests
-#   4. servicing  - a real DISM mount / Add-Package / commit against a small
+# Five independent gates on every push and pull request:
+#   1. validate   - Validate-WinISO.ps1 (parse every entry point + headless GUI wiring)
+#   2. tests      - the standalone headless suites (catalog selection, level
+#                   naming, cleanup, GUI wiring) and both self-tests
+#   3. lint       - PSScriptAnalyzer with PSScriptAnalyzerSettings.psd1
+#   4. pester     - the Pester suite under Scripts\Tests
+#   5. servicing  - a real DISM mount / Add-Package / commit against a small
 #                   WinPE image built on the runner (needs the Windows ADK)
 #
 # The suite uses the legacy "Should Be" assertion syntax, which Pester 5
 # removed, so the Pester step pins a 3.4/4.x version instead of the 5.x that
 # the runner image also ships.
+#
+# Every script in step 2 exits non-zero on failure, which is what makes this
+# the cheap guard against a parse error or a broken rule reaching a release.
 
 name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -37,6 +41,37 @@ jobs:
       - name: Parse and headless GUI wiring
         shell: powershell
         run: .\Scripts\Validate-WinISO.ps1
+
+  tests:
+    name: Headless test scripts
+    runs-on: windows-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Catalog row selection and package policy
+        shell: powershell
+        run: .\Scripts\Test-WinISOCatalogSelection.ps1
+
+      - name: Level naming from applied packages
+        shell: powershell
+        run: .\Scripts\Test-WinISOLevelNaming.ps1
+
+      - name: Working-folder cleanup
+        shell: powershell
+        run: .\Scripts\Test-WinISOCleanup.ps1
+
+      - name: GUI wiring (controls, timers, StrictMode property reads)
+        shell: powershell
+        run: .\Scripts\Test-WinISOGuiWiring.ps1
+
+      - name: Integrity self-test (container guard, ordering, manifests)
+        shell: powershell
+        run: .\Scripts\Test-WinISOIntegrity.ps1 -SelfTest
+
+      - name: Downloader self-test (catalog parse, size and digest checks)
+        shell: powershell
+        run: .\Scripts\Get-WinISOUpdates.ps1 -SelfTest
 
   lint:
     name: PSScriptAnalyzer
