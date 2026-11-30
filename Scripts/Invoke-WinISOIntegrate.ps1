@@ -93,11 +93,13 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     Log ('no download manifest at ' + $manifestPath + '; package hashes cannot be checked')
 }
 
-# A .msu is a CAB. A file that starts with something else (a WIM saved as
-# .msu, for example) would only surface as an opaque DISM failure after a full
-# mount, so it is refused here where the message still names the file.
+# A .msu is normally a CAB. On Windows 11 24H2 and later a cumulative
+# update is itself a WIM-based package (MSWIM) that DISM applies directly, so
+# those are accepted here; older releases refuse them. Checkpoint discovery for
+# such packages is handled by Invoke-WinISOServiceImage, which stages the
+# checkpoint siblings in a clean folder.
 foreach ($pkg in $Packages) {
-    $container = Test-WinISOPackageContainer -Path ([string]$pkg)
+    $container = Test-WinISOPackageContainer -Path ([string]$pkg) -AllowWimPackage
     if (-not $container.Ok) {
         Log ('CONTAINER ERROR: ' + $container.Detail)
         throw ('refusing to integrate ' + (Split-Path $pkg -Leaf) + ': ' + $container.Detail)

@@ -173,6 +173,13 @@ Applicable : Yes
         $wimCheck = Test-WinISOPackageContainer -Path $probeWim
         if ($wimCheck.Ok) { $problems += 'the container guard accepted a WIM payload' }
         elseif ($wimCheck.Detail -notmatch 'MSWIM') { $problems += 'the WIM rejection did not name MSWIM' }
+        elseif ($wimCheck.Kind -ne 'WIM') { $problems += 'the WIM payload was not classified as a WIM' }
+        # Windows 11 24H2 and later ship the cumulative update as this container,
+        # so the callers that target those releases opt in.
+        $wimOptIn = Test-WinISOPackageContainer -Path $probeWim -AllowWimPackage
+        if (-not $wimOptIn.Ok) { $problems += '-AllowWimPackage did not accept a 24H2+ WIM-based package' }
+        elseif ($wimOptIn.Kind -ne 'WIM') { $problems += 'an allowed WIM package lost its kind' }
+        if ($cabCheck.Kind -ne 'CAB') { $problems += 'a CAB payload was not classified as a CAB' }
         if ((Test-WinISOPackageContainer -Path (Join-Path $tmp 'no-such.msu')).Ok) { $problems += 'the container guard accepted a missing file' }
 
         # 5c. package architecture, read from the catalog file name.

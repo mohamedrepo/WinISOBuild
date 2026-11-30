@@ -788,7 +788,7 @@ foreach ($c in $toProcess) {
                 Write-Host ('  ' + $hashCheck.Detail)
                 # A correct download of the wrong container is still unusable:
                 # the catalog has served WIMs under .msu names.
-                $payload = Test-WinISOPackageContainer -Path $dest
+                $payload = Test-WinISOPackageContainer -Path $dest -AllowWimPackage:($Build -ge 26100)
                 if ($payload.Ok) { Write-Host ('  ' + $payload.Detail) }
                 else {
                     Write-Host ('  DL-UNUSABLE ' + $payload.Detail)
@@ -834,7 +834,7 @@ foreach ($c in $toProcess) {
         $actualBytes = [long]$saved.Bytes
         Write-Host ('DL-DONE ' + $name + ' ' + (Format-WinISOMebibytes $actualBytes) + 'MB')
         Write-Host ('  ' + $saved.Detail)
-        $payload = Test-WinISOPackageContainer -Path $dest
+        $payload = Test-WinISOPackageContainer -Path $dest -AllowWimPackage:($Build -ge 26100)
         if ($payload.Ok) { Write-Host ('  ' + $payload.Detail) }
         else {
             Write-Host ('  DL-UNUSABLE ' + $payload.Detail)

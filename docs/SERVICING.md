@@ -43,38 +43,52 @@ Phase 3 and Phase 4. Without it, only required and recommended packages are
 selected, and the image stops at the newest security update. A preview is not a
 roll-forward step to a later security update — the next B release supersedes it.
 
-## Why a package can be unusable even though its hash matches
+## WIM-based packages (Windows 11 24H2 and later)
 
-An `.msu` is a CAB: it starts with the four bytes `MSCF`. DISM `/Add-Package`
-accepts nothing else.
+An `.msu` for Windows 10 or Windows 11 21H2-23H2 is a CAB: it starts with
+`MSCF`. From Windows 11 24H2 the cumulative update is instead a **WIM-based
+package** - the `.msu` itself starts with `4d 53 57 49 4d` (`MSWIM`) - and
+DISM `/Add-Package` applies it directly.
 
-On 2026-11-29 this workspace's catalog downloads were all WIM containers
-(`4d 53 57 49 4d` = `MSWIM`) with an `.msu` name:
+That is what this workspace downloaded on 2026-11-29:
 
 ```
-windows11.0-kb5132057-x64_ed1098ec….msu   4,755,390,029 bytes  sha256 ed158876…
-windows11.0-kb5043080-x64_95344967….msu     533,761,740 bytes  sha256 81963261…
-windows11.0-kb5126052-x64-ndp481_082cfd58….msu  96,738,688 bytes  MSCF (a real CAB)
+windows11.0-kb5132057-x64_ed1098ec....msu      4,755,390,029 bytes  sha256 ed158876...  MSWIM
+windows11.0-kb5043080-x64_95344967....msu        533,761,740 bytes  sha256 81963261...  MSWIM
+windows11.0-kb5126052-x64-ndp481_082cfd58....msu  96,738,688 bytes  MSCF (a real CAB)
 ```
 
-Every `windows11.0-kb…` (OS) payload was a WIM; every `…-ndp481` (.NET) payload
-was a genuine CAB. What was checked, so the conclusion is not a guess:
+The first release of the container guard treated `MSWIM` as "not a package" and
+refused it. That was wrong: the container is the documented 24H2+ format, and
+refusing it meant no cumulative update could ever be applied.
 
-- `curl -I` on each delivery URL returns a `Content-Length` equal to the file on
-  disk, so nothing was truncated by the download;
-- `curl -r 0-15` on the same URL returns the same first bytes as the local file;
-- the local SHA-256 equals the digest the catalog publishes for that file name,
-  so the bytes are what Microsoft's catalog describes — a WIM;
-- all four KB5132057 rows (25H2/26H2 × arm64/x64) and both files of each are
-  WIMs, so no alternate row serves a CAB;
-- the catalog row size `5,289,151,769` is exactly `533,761,740 + 4,755,390,029`,
-  the sum of the two files, which is why comparing it to one file warned falsely;
-- `dism /Get-WimInfo` reads a single image named `content` in each, and mounting
-  them fails with `Error: 87`.
+### Checkpoint cumulative updates
 
-Consequence: `Add-Package` reports `0x80070570` after the whole mount, and the
-image cannot reach 26300.10075 from these files. The tool now says so up front
-instead of after twelve minutes.
+From 24H2 a cumulative update may depend on an earlier *checkpoint* cumulative
+update (the 24H2 baseline is KB5043080). Microsoft's instruction is to call
+`/Add-Package` with the target update and keep only the target and its
+checkpoint packages in the folder named by `/PackagePath`; DISM discovers and
+installs the checkpoints it needs, and processes packages whose revision is less
+than or equal to the target.
+
+`New-WinISOPackageStage` builds that folder per KB under `Work\stage\<KB>`:
+hard links (a copy only across volumes) to the target package and to the
+checkpoint files the download recorded for the same KB, plus KB5043080 when no
+sibling was recorded. Unrelated MSUs are never staged, so DISM cannot pick up a
+package that was not selected.
+
+`Test-WinISOPackageContainer` therefore takes `-AllowWimPackage`. Phase 4,
+`Invoke-WinISOIntegrate.ps1` and `Get-WinISOUpdates.ps1` (for build 26100 and
+later) opt in; `WinISOBuildTasks` keeps refusing, because a WinPE image has no
+checkpoint chain to satisfy.
+
+### What was verified, and what was not
+
+The container classification, the WIM opt-in, the staging layout and the
+selection rules are covered by the headless suites. The end-to-end
+`/Add-Package` against a real 24H2 image needs elevation and about twelve
+minutes of mount time and has **not** been run in this workspace, so the
+first real servicing run is still the proof.
 
 ## Which file gets applied
 
@@ -95,12 +109,12 @@ never treated as a mismatch.
 `Test-WinISOPackageContainer` (in `WinISOIntegrity.psm1`) reads the first bytes
 and the size, and every `Add-Package` caller runs it first:
 
-| entry point | behaviour on a non-CAB |
-|---|---|
-| Phase 4 (`WinISOService.psm1`) | `not-a-package` result, image error, no mount work |
-| `Get-WinISOUpdates.ps1` | `DL-UNUSABLE`, `payload_ok = false` in `Reports\DOWNLOAD-MANIFEST.json`, exit 1 |
-| `Invoke-WinISOIntegrate.ps1` | throws before mounting |
-| `WinISOBuildTasks.psm1` | `not-a-package` in the failed list (image and WinPE stages) |
+| entry point | CAB/MSU | WIM-based (24H2+) | anything else |
+|---|---|---|---|
+| Phase 4 (`WinISOService.psm1`) | extract payload, apply | accepted, staged with its checkpoints | `not-a-package`, image error, no mount work |
+| `Get-WinISOUpdates.ps1` | accepted | accepted for build 26100+, else `DL-UNUSABLE` | `DL-UNUSABLE`, exit 1 |
+| `Invoke-WinISOIntegrate.ps1` | accepted | accepted | throws before mounting |
+| `WinISOBuildTasks.psm1` | accepted | `not-a-package` (no checkpoint chain in WinPE) | `not-a-package` in the failed list |
 
 Check a file yourself:
 

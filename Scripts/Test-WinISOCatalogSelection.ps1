@@ -92,7 +92,10 @@ $manifest = [pscustomobject]@{
     )
 }
 Check 'production selection' ((@(Select-WinISOUpdatePackages -Manifest $manifest) | Sort-Object) -join ',') 'KB5126052,KB5132061'
-Check 'optional adds only the preview CU' ((@(Select-WinISOUpdatePackages -Manifest $manifest -IncludeOptional) | Sort-Object) -join ',') 'KB5126052,KB5132057,KB5132061'
+# -IncludeOptional adds the preview cumulative update and the .NET cumulative
+# update; Setup / Safe OS dynamic updates stay out because they patch boot.wim
+# and WinRE, not install.wim.
+Check 'optional adds the preview CU and the .NET CU, never Setup' ((@(Select-WinISOUpdatePackages -Manifest $manifest -IncludeOptional) | Sort-Object) -join ',') 'KB5126052,KB5132057,KB5132061,KB5137006'
 Check 'no manifest selects nothing' ([string]@(Select-WinISOUpdatePackages -Manifest $null).Count) '0'
 
 Write-Host 'Get-WinISOUpdatePackageOrder'

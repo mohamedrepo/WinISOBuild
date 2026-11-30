@@ -332,9 +332,9 @@ function Select-WinISONewestCumulativeUpdate {
 function Select-WinISOUpdatePackages {
     # The KBs Phase 4 services, from an update manifest.
     #   Required + Recommended always.
-    #   Optional only with -IncludeOptional, and only cumulative updates: the same
-    #   bucket also holds Setup / Safe OS dynamic updates, which patch boot.wim and
-    #   WinRE and cannot be added to install.wim.
+    #   Optional only with -IncludeOptional, and only cumulative updates (OS and
+    #   .NET): the same bucket also holds Setup / Safe OS dynamic updates, which
+    #   patch boot.wim and WinRE and cannot be added to install.wim.
     param([object]$Manifest = $null, [switch]$IncludeOptional)
     if (-not $Manifest) { return @() }
     $kbs = New-Object 'System.Collections.Generic.List[string]'
@@ -349,7 +349,7 @@ function Select-WinISOUpdatePackages {
     if ($IncludeOptional) {
         foreach ($c in @($Manifest.candidates)) {
             if ([string]$c.recommendation -ne 'Optional') { continue }
-            if ([string]$c.type -ne 'Latest CU') { continue }
+            if ([string]$c.type -ne 'Latest CU' -and [string]$c.type -ne '.NET CU') { continue }
             $kb = [string]$c.kb
             if ($kb -and -not $kbs.Contains($kb)) { $kbs.Add($kb) }
         }
@@ -2107,6 +2107,70 @@ function Expand-WinISOMsuToCab {
     return $cab.FullName
 }
 
+function New-WinISOPackageStage {
+    # Stages one package and the checkpoint packages the catalog lists for the
+    # same KB in a clean folder. Starting with Windows 11 24H2, DISM discovers
+    # checkpoint cumulative updates from the folder that holds the target
+    # package; leaving unrelated MSUs in that folder lets it process packages
+    # that were not selected. Hard links avoid a second copy on the same volume.
+    param(
+        [string]$Workspace,
+        [string]$Kb,
+        [string]$PackagePath,
+        [string]$LogPath = ''
+    )
+    $stageDir = Join-Path (Join-Path (Join-Path $Workspace 'Work') 'stage') $Kb
+    if (-not (Test-Path -LiteralPath $stageDir)) { [void](New-Item -ItemType Directory -Path $stageDir -Force) }
+    Get-ChildItem -LiteralPath $stageDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+    $link = {
+        param([string]$Source)
+        $dest = Join-Path $stageDir ([System.IO.Path]::GetFileName($Source))
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue }
+        try {
+            [void](New-Item -ItemType HardLink -Path $dest -Target $Source -ErrorAction Stop)
+        }
+        catch {
+            Copy-Item -LiteralPath $Source -Destination $dest -Force
+        }
+        return $dest
+    }
+    $stagedTarget = & $link $PackagePath
+    $siblings = 0
+    $downloadManifest = Join-Path (Join-Path $Workspace 'Reports') 'DOWNLOAD-MANIFEST.json'
+    if (Test-Path -LiteralPath $downloadManifest) {
+        try {
+            $dl = Get-Content -LiteralPath $downloadManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($f in @($dl.files)) {
+                if ([string]$f.kb -ne $Kb) { continue }
+                if (-not $f.file) { continue }
+                $src = Join-Path (Join-Path $Workspace 'Updates') ([string]$f.file)
+                if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+                if ([System.IO.Path]::GetFullPath($src) -ieq [System.IO.Path]::GetFullPath($PackagePath)) { continue }
+                [void](& $link $src)
+                $siblings++
+            }
+        }
+        catch {
+            if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('Checkpoint staging for ' + $Kb + ' could not read DOWNLOAD-MANIFEST.json: ' + $_.Exception.Message) }
+        }
+    }
+    if ($siblings -eq 0) {
+        # The 24H2+ baseline checkpoint is KB5043080. Staging it is safe: DISM
+        # treats it as a checkpoint source, not as a target package.
+        $updatesDir = Join-Path $Workspace 'Updates'
+        $baseline = @(Get-ChildItem -LiteralPath $updatesDir -Filter '*kb5043080*.msu' -File -ErrorAction SilentlyContinue)
+        foreach ($b in $baseline) {
+            if ([System.IO.Path]::GetFullPath($b.FullName) -ieq [System.IO.Path]::GetFullPath($PackagePath)) { continue }
+            [void](& $link $b.FullName)
+            $siblings++
+        }
+    }
+    if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('Staged ' + $Kb + ' with ' + $siblings + ' checkpoint file(s) in ' + $stageDir) }
+    return $stagedTarget
+}
+
 # Chooses the package file for each requested KB. The file the download
 # recorded wins, so a stray copy under Updates\ can never be substituted; a name
 # search is only the fallback for a manifest written before downloads were
@@ -2466,9 +2530,11 @@ function Invoke-WinISOServiceImage {
                         Add-WinISOLogLine -Path $log -Line ($pkg.Kb + ': already contained; skipped')
                         continue
                     }
-                    # A .msu is a CAB: a WIM saved as .msu is rejected here
-                    # rather than after a whole mount of DISM time.
-                    $container = Test-WinISOPackageContainer -Path ([string]$pkg.Path)
+                    # Windows 11 24H2+ ships cumulative updates as WIM-based
+                    # packages (MSWIM) that DISM applies directly. A WIM package
+                    # is staged with its checkpoint sibling in a clean folder so
+                    # DISM discovers only the intended checkpoint chain.
+                    $container = Test-WinISOPackageContainer -Path ([string]$pkg.Path) -AllowWimPackage
                     if (-not $container.Ok) {
                         $pkgResult.Result = 'not-a-package'
                         $pkgResult.Note = $container.Detail
@@ -2477,8 +2543,20 @@ function Invoke-WinISOServiceImage {
                         $img.Updates.Add([pscustomobject]$pkgResult)
                         continue
                     }
-                    $cabPath = Expand-WinISOMsuToCab -PackagePath $pkg.Path -WorkDir (Join-Path $full 'Updates\_expanded') -LogPath $log
-                    if (-not $cabPath -and (Test-Path -LiteralPath ([string]$pkg.Path) -PathType Leaf)) { $cabPath = [string]$pkg.Path }
+                    $cabPath = ''
+                    if ($container.Kind -eq 'WIM') {
+                        if ([int]$pkg.Revision -gt 0) {
+                            $cabPath = New-WinISOPackageStage -Workspace $full -Kb ([string]$pkg.Kb) -PackagePath ([string]$pkg.Path) -LogPath $log
+                            $r.Steps.Add('Staged ' + $pkg.Kb + ' with its checkpoint package(s) for DISM checkpoint discovery.')
+                        }
+                        else {
+                            $cabPath = [string]$pkg.Path
+                        }
+                    }
+                    else {
+                        $cabPath = Expand-WinISOMsuToCab -PackagePath $pkg.Path -WorkDir (Join-Path $full 'Updates\_expanded') -LogPath $log
+                        if (-not $cabPath -and (Test-Path -LiteralPath ([string]$pkg.Path) -PathType Leaf)) { $cabPath = [string]$pkg.Path }
+                    }
                     if (-not $cabPath) {
                         $pkgResult.Result = 'failed-extract'
                         $pkgResult.Note = 'Could not extract a payload .cab (expand.exe and wusa /extract both failed).'

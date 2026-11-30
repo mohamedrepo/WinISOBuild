@@ -294,8 +294,14 @@ function Test-WinISOPackageOrder {
 # mount before failing with 0x80070570. Reading the first bytes turns that into
 # one line before anything is mounted or extracted.
 function Test-WinISOPackageContainer {
-    param([string]$Path = '')
-    $res = [ordered]@{ Ok = $false; Detail = '' }
+    param(
+        [string]$Path = '',
+        # Windows 11 24H2 and later deliver cumulative updates as WIM-based
+        # packages (the .msu file itself starts with MSWIM). DISM applies that
+        # container directly; callers that target those releases opt in.
+        [switch]$AllowWimPackage
+    )
+    $res = [ordered]@{ Ok = $false; Kind = ''; Detail = '' }
     if (-not $Path) {
         $res.Detail = 'no package path was given'
         return [pscustomobject]$res
@@ -325,7 +331,14 @@ function Test-WinISOPackageContainer {
         return [pscustomobject]$res
     }
     if ($magic -like '4d5357494d*') {
-        $res.Detail = ($leaf + ' is a WIM container (MSWIM), not an MSU/CAB: DISM /Add-Package cannot use it. Replace it with a real package from the Microsoft Update Catalog.')
+        $res.Kind = 'WIM'
+        if ($AllowWimPackage) {
+            $res.Ok = $true
+            $res.Detail = ($leaf + ' is a WIM-based update package (MSWIM), ' + [math]::Round($bytes / 1MB, 1) + ' MB; DISM applies this container directly on Windows 11 24H2 and later.')
+        }
+        else {
+            $res.Detail = ($leaf + ' is a WIM container (MSWIM). It is a WIM-based update package that DISM can apply on Windows 11 24H2 and later; callers targeting those releases must opt in with -AllowWimPackage.')
+        }
         return [pscustomobject]$res
     }
     if ($magic -notlike '4d534346*') {
@@ -333,6 +346,7 @@ function Test-WinISOPackageContainer {
         return [pscustomobject]$res
     }
     $res.Ok = $true
+    $res.Kind = 'CAB'
     $res.Detail = ($leaf + ' is a CAB/MSU, ' + [math]::Round($bytes / 1MB, 1) + ' MB')
     return [pscustomobject]$res
 }
