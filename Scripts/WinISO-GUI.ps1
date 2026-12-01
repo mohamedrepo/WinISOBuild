@@ -62,6 +62,9 @@ function New-WinISOOrchestratorArgs {
         [int[]]$ImageIndexes = @(),
         [string]$UpdateManifest = '',
         [switch]$RunCleanup,
+        [switch]$CleanupWorkspace,
+        [switch]$KeepBuildBackup,
+        [switch]$CleanupUpdates,
         [string]$UnattendFile = '',
         [string]$OutputIsoName = '',
         [switch]$RunResetBase,
@@ -81,6 +84,9 @@ function New-WinISOOrchestratorArgs {
     if ($UpdateManifest) { $a += '-UpdateManifest'; $a += $UpdateManifest }
     if ($RunCleanup) { $a += '-RunCleanup' }
     if ($RunCleanup -and $RunResetBase) { $a += '-ResetBase' }
+    if ($CleanupWorkspace) { $a += '-CleanupWorkspace' }
+    if ($CleanupWorkspace -and $KeepBuildBackup) { $a += '-KeepBuildBackup' }
+    if ($CleanupWorkspace -and $CleanupUpdates) { $a += '-CleanupUpdates' }
     if ($UnattendFile) { $a += '-UnattendFile'; $a += $UnattendFile }
     if ($OutputIsoName) { $a += '-OutputIsoName'; $a += $OutputIsoName }
     if ($IncludeOptional) { $a += '-IncludeOptional' }
@@ -268,6 +274,32 @@ function Invoke-WinISOSelfTest {
     if ($joined -notmatch '-TargetPhase\s+4') { $problems += 'arg builder did not emit target phase' }
     if ($joined -notmatch '-ImageIndexes\s+6,7') { $problems += 'arg builder did not join image indexes' }
     if ($joined -notmatch '-SkipPhase\s+1,2') { $problems += 'arg builder did not join skip phases' }
+
+    $a2 = New-WinISOOrchestratorArgs -Workspace 'D:\WimMount' -CleanupWorkspace -KeepBuildBackup -CleanupUpdates
+    if ($a2 -notcontains '-CleanupWorkspace') { $problems += 'arg builder missing -CleanupWorkspace' }
+    if ($a2 -notcontains '-KeepBuildBackup') { $problems += 'arg builder missing -KeepBuildBackup' }
+    if ($a2 -notcontains '-CleanupUpdates') { $problems += 'arg builder missing -CleanupUpdates' }
+
+    # Not keeping the backup is the orchestrator's default, so asking for that
+    # must not invent a flag for it.
+    $a3 = New-WinISOOrchestratorArgs -Workspace 'D:\WimMount' -CleanupWorkspace
+    if ($a3 -contains '-KeepBuildBackup') { $problems += 'arg builder emitted -KeepBuildBackup without being asked' }
+    if ($a3 -contains '-CleanupUpdates') { $problems += 'arg builder emitted -CleanupUpdates without being asked' }
+
+    # Every switch the builder emits has to exist on the orchestrator, or the
+    # run dies at parameter binding before the first phase starts.
+    $orchTokens = $null; $orchErrors = $null
+    $orchAst = [System.Management.Automation.Language.Parser]::ParseFile($script:Orchestrator, [ref]$orchTokens, [ref]$orchErrors)
+    $orchParams = @($orchAst.ParamBlock.Parameters | ForEach-Object { '-' + $_.Name.VariablePath.UserPath })
+    foreach ($emitted in @($a2, $a3)) {
+        $start = [array]::IndexOf([object[]]$emitted, [string]$script:Orchestrator)
+        for ($i = $start + 1; $i -lt $emitted.Count; $i++) {
+            $token = [string]$emitted[$i]
+            if ($token -match '^-[A-Za-z]' -and $orchParams -notcontains $token) {
+                $problems += ('arg builder emits ' + $token + ', which the orchestrator does not declare')
+            }
+        }
+    }
 
     $u = New-WinISOUnattendArgs -OutputPath 'D:\WimMount\Output\unattend.xml' -ComputerName 'LAB01' -LocalAccountName 'labuser' -LocalAccountAdmin
     if ($u -notcontains '-ComputerName') { $problems += 'unattend arg builder missing -ComputerName' }
@@ -552,10 +584,17 @@ $chkCleanup = New-Object System.Windows.Forms.CheckBox
 $chkCleanup.Text = 'Component cleanup (/StartComponentCleanup /ResetBase)'; $chkCleanup.AutoSize = $true; $chkCleanup.Location = '14,104'
 $chkAnswer = New-Object System.Windows.Forms.CheckBox
 $chkAnswer.Text = 'Copy unattend.xml to the USB as autounattend.xml'; $chkAnswer.AutoSize = $true; $chkAnswer.Location = '400,104'
+$chkCleanupWs = New-Object System.Windows.Forms.CheckBox
+$chkCleanupWs.Text = 'Clean workspace after build'; $chkCleanupWs.AutoSize = $true; $chkCleanupWs.Location = '14,128'
+$chkCleanupWs.Checked = $true
+$chkKeepBackup = New-Object System.Windows.Forms.CheckBox
+$chkKeepBackup.Text = 'Keep backup (Backup\install.wim.pre-servicing)'; $chkKeepBackup.AutoSize = $true; $chkKeepBackup.Location = '250,128'
+$chkCleanupUpd = New-Object System.Windows.Forms.CheckBox
+$chkCleanupUpd.Text = 'Clean downloaded updates'; $chkCleanupUpd.AutoSize = $true; $chkCleanupUpd.Location = '550,128'
 $lblHashVal = New-Object System.Windows.Forms.Label
-$lblHashVal.Text = ''; $lblHashVal.AutoSize = $true; $lblHashVal.Location = '14,132'
+$lblHashVal.Text = ''; $lblHashVal.AutoSize = $true; $lblHashVal.Location = '14,152'
 $lblHashVal.Font = New-Object System.Drawing.Font('Consolas', 8)
-$grpOut.Controls.AddRange(@($lblOutName, $txtOut, $lblOutHint, $lblLastApplied, $lblLastAppliedVal, $btnCopySummary, $btnVerify, $btnHashCopy, $lblLastAppliedHint, $chkCleanup, $chkAnswer, $lblHashVal))
+$grpOut.Controls.AddRange(@($lblOutName, $txtOut, $lblOutHint, $lblLastApplied, $lblLastAppliedVal, $btnCopySummary, $btnVerify, $btnHashCopy, $lblLastAppliedHint, $chkCleanup, $chkAnswer, $chkCleanupWs, $chkKeepBackup, $chkCleanupUpd, $lblHashVal))
 Add-Cell $grpOut 4 0 2
 
 # ===== ROW 5: ADK | USB | Actions =====
@@ -589,6 +628,7 @@ $lblFs = New-Object System.Windows.Forms.Label
 $lblFs.Text = 'Format'; $lblFs.AutoSize = $true; $lblFs.Location = '14,74'
 $cmbFs = New-Object System.Windows.Forms.ComboBox
 $cmbFs.DropDownStyle = 'DropDownList'; $cmbFs.Location = '68,70'; $cmbFs.Size = New-Object System.Drawing.Size(86, 23)
+[void]$cmbFs.Items.Add('Auto')
 [void]$cmbFs.Items.Add('NTFS')
 [void]$cmbFs.Items.Add('FAT32')
 [void]$cmbFs.Items.Add('exFAT')
@@ -601,7 +641,7 @@ $progUsb.Location = '14,98'; $progUsb.Size = New-Object System.Drawing.Size(290,
 $btnUsb = New-Object System.Windows.Forms.Button
 $btnUsb.Text = 'Select USB flash drive and burn'; $btnUsb.Size = New-Object System.Drawing.Size(290, 26); $btnUsb.Location = '14,122'; $btnUsb.Anchor = 'Top,Left,Right'
 $lblUsb = New-Object System.Windows.Forms.Label
-$lblUsb.Text = 'Erases the selected drive, then formats it with the chosen filesystem (NTFS by default) and copies the install media. FAT32 splits install.wim under 4 GB.'; $lblUsb.AutoSize = $false
+$lblUsb.Text = 'Erases the selected drive, then formats it (Auto = FAT32, capped at 32 GB, unless sources\install.esd needs NTFS), writes MBR+PBR boot code via bootsect.exe, marks partition active, and copies the install media. FAT32 splits install.wim under 4 GB.'; $lblUsb.AutoSize = $false
 $lblUsb.Location = '14,152'; $lblUsb.Size = New-Object System.Drawing.Size(292, 40)
 $grpUsb.Controls.AddRange(@($lblBurnIso, $txtBurnIso, $btnBurnIso, $lblFs, $cmbFs, $chkFullLog, $progUsb, $btnUsb, $lblUsb))
 $actRow.Controls.Add($grpUsb, 1, 0)
@@ -1175,6 +1215,8 @@ function Start-Run {
     $args = New-WinISOOrchestratorArgs -Workspace $ws -SourceIso $iso -TargetPhase $TargetPhase -Profile ([string]$cmbPf.SelectedItem) `
             -Drivers $drv -ImageIndexes $idx -UnattendFile $uaFile -OutputIsoName $outName -SkipPhase $skip `
             -RunCleanup:([bool]$chkCleanup.Checked) -RunResetBase:([bool]$chkCleanup.Checked) `
+            -CleanupWorkspace:([bool]$chkCleanupWs.Checked) -KeepBuildBackup:([bool]$chkKeepBackup.Checked) `
+            -CleanupUpdates:([bool]$chkCleanupUpd.Checked) `
             -IncludeOptional:([bool]$chkOpt.Checked) -Force:$force
 
     $logDir = Join-Path $env:TEMP ('winiso-gui-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -1585,7 +1627,7 @@ if ($btnUsb) {
             [void][System.Windows.Forms.MessageBox]::Show($missing, 'Burn ISO to USB', 'OK', 'Warning')
             return
         }
-        $fileSystem = 'NTFS'
+        $fileSystem = 'Auto'
         if ($cmbFs.SelectedItem) { $fileSystem = [string]$cmbFs.SelectedItem }
 
         $confirm = 'This will erase ALL data on the selected USB flash drive, format it ' + $fileSystem + ', and copy the Windows installation media onto it.' + $nl + $nl + 'Target ISO: ' + $iso + $nl + $nl + 'Proceed?'

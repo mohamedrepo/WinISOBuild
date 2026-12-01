@@ -3,13 +3,16 @@
 # installation medium: it wipes the disk, creates one partition, formats it,
 # mounts the ISO read-only and copies the media tree onto the drive.
 #
-# The filesystem defaults to NTFS, which UEFI firmware on current machines
-# reads natively and which stores the whole install.wim without splitting.
-# -FileSystem FAT32 keeps the drive recognised by the widest range of firmware
-# and splits install.wim with DISM /Split-Image into install.swm parts (Windows
-# Setup reads them natively) so no single file exceeds the 4 GB FAT32 limit.
-# -FileSystem exFAT also stores the image whole and avoids FAT32's per-file
-# limit; -FileSystem Auto picks FAT32 unless the media cannot fit it.
+# The filesystem defaults to Auto, which chooses FAT32 (for widest firmware
+# compatibility) unless sources\install.esd is 4 GB or larger, which cannot be
+# split and so does not fit FAT32; that case uses NTFS. A FAT32 partition is
+# capped at 32 GB, the largest volume Windows will itself format as FAT32.
+# FAT32 splits install.wim with DISM /Split-Image
+# into install.swm parts (Windows Setup reads them natively) so no single file
+# exceeds the 4 GB FAT32 limit. -FileSystem exFAT also stores the image whole
+# and avoids FAT32's per-file limit. The script writes MBR+PBR boot code via
+# bootsect.exe from the media (boot\bootsect.exe) and marks the partition
+# active so the resulting USB is bootable on both UEFI and BIOS/CSM.
 #
 # Nothing is erased until the media is trusted: the ISO's own autounattend.xml
 # and -AnswerFile are audited for a credential that would ship on the stick, and
@@ -27,8 +30,8 @@
 # Exit codes: 0 = success, 1 = failure (the ERROR line carries the reason).
 #
 # Examples:
-#   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1
-#   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1
+#   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1              # Auto (FAT32 if it fits)
+#   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1 -FileSystem NTFS
 #   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1 -FileSystem FAT32
 #   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1 -DryRun
 #   .\Burn-WinISOToUsb.ps1 -IsoPath D:\WimMount\Output\win11.iso -DiskNumber 1 -MediaManifest D:\WimMount\Output\win11.iso.media.json
@@ -38,7 +41,7 @@ param(
     [Parameter(Mandatory)][string]$IsoPath,
     [Parameter(Mandatory)][int]$DiskNumber,
     [string]$ProgressPath = '',
-    [ValidateSet('NTFS', 'FAT32', 'exFAT', 'Auto')][string]$FileSystem = 'NTFS',
+    [ValidateSet('NTFS', 'FAT32', 'exFAT', 'Auto')][string]$FileSystem = 'Auto',
     [string]$Label = 'WINISO',
     [string]$AnswerFile = '',
     [string]$MediaManifest = '',
@@ -376,6 +379,34 @@ try {
         if ($volume -and $volume.FileSystem) { break }
     }
     if (-not $volume) { Stop-Burn ('the formatted volume ' + $letter + ': did not come back online.') }
+
+    # Mark the partition as active (required for BIOS/CSM boot)
+    Write-BurnLine ('PHASE:setting partition active on disk ' + $DiskNumber)
+    try {
+        Set-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber -IsActive $true -ErrorAction Stop
+    }
+    catch {
+        Write-BurnLine ('WARNING: could not set partition active: ' + $_.Exception.Message)
+    }
+
+    # Write MBR and PBR boot code (required for UEFI + BIOS/CSM boot)
+    # Use bootsect.exe from the mounted ISO media (boot\bootsect.exe)
+    $bootsectPath = Join-Path $mediaRoot 'boot\bootsect.exe'
+    if (Test-Path -LiteralPath $bootsectPath) {
+        Write-BurnLine ('PHASE:writing boot sectors via ' + $bootsectPath)
+        try {
+            & $bootsectPath /nt60 ($letter + ':') /mbr /force
+            if ($LASTEXITCODE -ne 0) {
+                Write-BurnLine ('WARNING: bootsect.exe exited with code ' + $LASTEXITCODE)
+            }
+        }
+        catch {
+            Write-BurnLine ('WARNING: bootsect.exe failed: ' + $_.Exception.Message)
+        }
+    }
+    else {
+        Write-BurnLine ('INFO: bootsect.exe not found in media (boot\bootsect.exe), skipping boot sector write')
+    }
 
     $freeBytes = [double]$volume.SizeRemaining
     if ($freeBytes -lt ($totalBytes + 200MB)) {

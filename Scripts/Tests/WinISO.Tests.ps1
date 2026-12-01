@@ -83,14 +83,14 @@ Describe 'External process argument quoting' {
 }
 
 Describe 'USB burner' {
-    It 'defaults to NTFS and accepts FAT32 and exFAT' {
+    It 'defaults to Auto and accepts FAT32 and exFAT' {
         $path = Join-Path $script:root 'Burn-WinISOToUsb.ps1'
         $tokens = $null
         $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
         @($errors).Count | Should Be 0
         $param = @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'FileSystem' })[0]
-        (($param.DefaultValue.Extent.Text).Trim([char]39, [char]34)) | Should Be 'NTFS'
+        (($param.DefaultValue.Extent.Text).Trim([char]39, [char]34)) | Should Be 'Auto'
         $set = [string]$param.Attributes[0].Extent.Text
         $set | Should Match 'FAT32'
         $set | Should Match 'exFAT'
