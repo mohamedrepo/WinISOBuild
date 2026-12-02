@@ -1,0 +1,101 @@
+[
+  {
+    "angle": "diff_scan",
+    "file": "Scripts/Burn-WinISOToUsb.ps1",
+    "line": 383,
+    "finding": "Active partition setting may fail silently on GPT disks but script continues",
+    "severity": "medium",
+    "detail": "Set-Partition -IsActive on a GPT disk fails (no active flag on GPT), but the catch block only logs a WARNING and continues. The script should detect GPT partition style and skip the active flag attempt instead of trying and warning. UEFI boot on GPT doesn't need an active partition, but BIOS/CSM on GPT is not supported. The current logic may leave users thinking BIOS boot was set up when it wasn't.",
+    "evidence": "Lines 383-390: try { Set-Partition ... -IsActive $true } catch { Write-BurnLine ('WARNING: could not set partition active: ' + $_.Exception.Message) }"
+  },
+  {
+    "angle": "diff_scan",
+    "file": "Scripts/Burn-WinISOToUsb.ps1",
+    "line": 392,
+    "finding": "bootsect.exe execution lacks proper exit code validation and error handling",
+    "severity": "high",
+    "detail": "bootsect.exe is invoked via & $bootsectPath /nt60 ($letter + ':') /mbr /force and $LASTEXITCODE is checked, but the command may produce output on stderr that isn't captured. More critically, bootsect.exe can return 0 even when it fails to write the MBR on some Windows versions. The script should also verify the boot sector was actually written by checking for the boot files on the drive after execution.",
+    "evidence": "Lines 394-408: & $bootsectPath /nt60 ... if ($LASTEXITCODE -ne 0) { Write-BurnLine ('WARNING: bootsect.exe exited with code ' + $LASTEXITCODE) }"
+  },
+  {
+    "angle": "diff_scan",
+    "file": "Scripts/Burn-WinISOToUsb.ps1",
+    "line": 273,
+    "finding": "Auto filesystem selection doesn't account for USB drive size > 32 GB with FAT32",
+    "severity": "medium",
+    "detail": "When FileSystem=Auto and there's no ESD, it picks FAT32. However, Windows refuses to format FAT32 volumes > 32 GB (capped at Fat32MaxVolume = 32 GB). The partition size is capped at line 320, but the drive letter assignment and format proceed with a 32 GB partition on a larger drive. This is documented behavior but the user may not expect their 64 GB drive to only use 32 GB. A warning should be emitted when the drive is larger than 32 GB and FAT32 is chosen.",
+    "evidence": "Lines 273-277: if ($fileSystem -eq 'Auto') { if ($esdTooBig) { $fileSystem = 'NTFS' } else { $fileSystem = 'FAT32' } } and line 320: if ($fileSystem -eq 'FAT32' -and $wantSize -gt $script:Fat32MaxVolume) { $wantSize = $script:Fat32MaxVolume }"
+  },
+  {
+    "angle": "diff_scan",
+    "file": "Scripts/WinISOService.psm1",
+    "line": 2110,
+    "finding": "New-WinISOPackageStage creates hard links without checking if source and destination are on same volume",
+    "severity": "medium",
+    "detail": "The $link scriptblock attempts New-Item -ItemType HardLink which fails across volumes. The catch falls back to Copy-Item, but this silently degrades from hard link to copy. On different volumes (e.g., Updates on D:, Work on C:), every checkpoint package is fully copied instead of linked. The function should detect cross-volume upfront and log the fallback reason.",
+    "evidence": "Lines 2127-2138: try { New-Item -ItemType HardLink ... } catch { Copy-Item ... } - no volume check, silent fallback"
+  },
+  {
+    "angle": "diff_scan",
+    "file": "Scripts/WinISOService.psm1",
+    "line": 2159,
+    "finding": "Hardcoded KB5043080 as baseline checkpoint for 24H2+ is fragile",
+    "severity": "medium",
+    "detail": "The fallback logic searches for '*kb5043080*.msu' as the 24H2+ baseline checkpoint. This KB is specific to Windows 11 24H2 (build 26100). Future releases will have different baseline checkpoints. The code should either read the baseline from the download manifest metadata or have a configurable mapping instead of a hardcoded KB.",
+    "evidence": "Lines 2159-2168: $baseline = @(Get-ChildItem -LiteralPath $updatesDir -Filter '*kb5043080*.msu' -File -ErrorAction SilentlyContinue)"
+  },
+  {
+    "angle": "removed_behavior_audit",
+    "file": "Scripts/WinISO-GUI.ps1",
+    "line": 275,
+    "finding": "Removed -NoKeepBuildBackup flag was a silent bug that would have failed at parameter binding",
+    "severity": "high",
+    "detail": "Release notes confirm the GUI initially wired cleanup checkboxes with -NoKeepBuildBackup which the orchestrator doesn't declare. This would have caused every GUI build run to fail at parameter binding before Phase 1. The fix (emitting only -KeepBuildBackup when checked) is correct, but the self-test added (line 275-289) should have caught this earlier. The test validates the argument builder against the orchestrator's actual parameter block - this is good defensive programming.",
+    "evidence": "Release notes lines 49-54; GUI diff lines 275-289: self-test parses orchestrator param block and validates builder output"
+  },
+  {
+    "angle": "cross_file_trace",
+    "file": "Scripts/WinISOIntegrity.psm1",
+    "line": 296,
+    "finding": "Test-WinISOPackageContainer magic bytes check reads 5 bytes but MSCF is 4 bytes",
+    "severity": "low",
+    "detail": "The function reads 5 bytes to detect both MSCF (4 bytes) and MSWIM (5 bytes). However, the MSCF check at line 344 uses '-notlike 4d534346*' which matches the first 4 bytes. Since 5 bytes are read, the magic string for a CAB file would be '4d534346XX' where XX is the 5th byte. The pattern '4d534346*' correctly matches this. This is correct but slightly confusing - a comment clarifying the 5th byte purpose would help.",
+    "evidence": "Lines 317-321: reads 5 bytes; line 333: MSWIM check '4d5357494d*'; line 344: MSCF check '4d534346*'"
+  },
+  {
+    "angle": "cross_file_trace",
+    "file": "Scripts/Invoke-WinISOIntegrate.ps1",
+    "line": 101,
+    "finding": "Invoke-WinISOIntegrate.ps1 calls Test-WinISOPackageContainer with -AllowWimPackage but doesn't handle checkpoint staging",
+    "severity": "medium",
+    "detail": "The standalone integration script (Invoke-WinISOIntegrate.ps1) now accepts WIM-based packages via -AllowWimPackage, but unlike Invoke-WinISOServiceImage (WinISOService.psm1 lines 2547-2554), it doesn't stage checkpoint packages. For Windows 11 24H2+ WIM-based CUs, DISM needs the checkpoint package in the same folder to discover the chain. This script will fail to apply 24H2+ CUs correctly without the checkpoint staging logic.",
+    "evidence": "Invoke-WinISOIntegrate.ps1 lines 101-107: calls Test-WinISOPackageContainer -AllowWimPackage but no New-WinISOPackageStage call; WinISOService.psm1 lines 2547-2554: stages checkpoint for WIM packages"
+  },
+  {
+    "angle": "cross_file_trace",
+    "file": "Scripts/WinISOService.psm1",
+    "line": 2547,
+    "finding": "WIM package staging only done when pkg.Revision > 0, but baseline checkpoint (KB5043080) has revision 0",
+    "severity": "high",
+    "detail": "In Invoke-WinISOServiceImage, WIM-based packages are staged with checkpoint siblings only when $pkg.Revision -gt 0 (line 2548). However, the fallback logic in New-WinISOPackageStage (lines 2159-2168) searches for KB5043080 as a baseline. If the target package has revision 0 (e.g., the baseline itself), it won't be staged, and the checkpoint chain won't be discoverable. The condition should also stage when the package IS the baseline or when checkpoint siblings exist.",
+    "evidence": "WinISOService.psm1 line 2548: if ([int]$pkg.Revision -gt 0) { $cabPath = New-WinISOPackageStage ... } else { $cabPath = [string]$pkg.Path }"
+  },
+  {
+    "angle": "claude_md_conventions",
+    "file": "Scripts/Burn-WinISOToUsb.ps1",
+    "line": 163,
+    "finding": "Elevation check uses .NET reflection instead of PowerShell idiom",
+    "severity": "low",
+    "detail": "The script uses ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) which is verbose. The project's CLAUDE.md doesn't prescribe a specific pattern, but other scripts in the codebase may use simpler approaches. Consistency with the codebase style would be better.",
+    "evidence": "Line 163: full .NET type reflection for admin check"
+  },
+  {
+    "angle": "claude_md_conventions",
+    "file": "Scripts/WinISOService.psm1",
+    "line": 2110,
+    "finding": "New function New-WinISOPackageStage lacks standard comment block (SYNOPSIS, DESCRIPTION, PARAMETER, EXAMPLES)",
+    "severity": "low",
+    "detail": "The CLAUDE.md specifies: 'Comment blocks: SYNOPSIS, DESCRIPTION, PARAMETER, EXAMPLES'. The new function New-WinISOPackageStage (line 2110) only has inline comments, not the standard PowerShell comment-based help format used elsewhere in the codebase (e.g., Get-WinISOVersion at line 23).",
+    "evidence": "Line 2110-2121: only inline comments; compare to line 23-32: full comment-based help"
+  }
+]

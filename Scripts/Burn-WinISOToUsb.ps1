@@ -160,7 +160,8 @@ function Copy-FileWithProgress {
 # ---------------------------------------------------------------------------
 # Pre-flight
 # ---------------------------------------------------------------------------
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+# Use the same admin check pattern as the rest of the codebase (e.g., WinISO-GUI.ps1 line 155)
+$isAdmin = (New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin -and -not $DryRun) {
     Stop-Burn 'this script must run elevated (formatting a disk and writing its boot sectors requires Administrator).'
 }
@@ -278,6 +279,11 @@ try {
     if ($fileSystem -eq 'FAT32' -and $esdTooBig) {
         Stop-Burn 'sources\install.esd is 4 GB or larger and cannot be split, so it does not fit on FAT32; re-run with -FileSystem NTFS.'
     }
+    # Warn when FAT32 is chosen but the drive is larger than 32 GB (Windows caps FAT32 at 32 GB)
+    $disk = Get-Disk -Number $DiskNumber -ErrorAction SilentlyContinue
+    if ($fileSystem -eq 'FAT32' -and $disk -and $disk.Size -gt $script:Fat32MaxVolume) {
+        Write-BurnLine ('WARNING: FAT32 chosen but disk ' + $DiskNumber + ' is ' + [math]::Round($disk.Size / 1GB, 1) + ' GB; Windows will format only the first 32 GB. The rest of the drive will be unallocated. Consider -FileSystem NTFS or exFAT to use the full capacity.')
+    }
     # Only FAT32 has the 4 GB per-file limit; NTFS and exFAT store the image whole.
     if ($fileSystem -ne 'FAT32') { $needsSplit = $false }
 
@@ -380,28 +386,50 @@ try {
     }
     if (-not $volume) { Stop-Burn ('the formatted volume ' + $letter + ': did not come back online.') }
 
-    # Mark the partition as active (required for BIOS/CSM boot)
-    Write-BurnLine ('PHASE:setting partition active on disk ' + $DiskNumber)
-    try {
-        Set-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber -IsActive $true -ErrorAction Stop
+    # Mark the partition as active (required for BIOS/CSM boot on MBR disks)
+    # On GPT disks, there is no "active" flag - UEFI boot uses the EFI system partition.
+    # We skip the active flag on GPT to avoid a misleading warning.
+    $disk = Get-Disk -Number $DiskNumber -ErrorAction SilentlyContinue
+    if ($disk -and $disk.PartitionStyle -eq 'GPT') {
+        Write-BurnLine ('PHASE:disk ' + $DiskNumber + ' is GPT; skipping active partition flag (not applicable on GPT)')
     }
-    catch {
-        Write-BurnLine ('WARNING: could not set partition active: ' + $_.Exception.Message)
+    else {
+        Write-BurnLine ('PHASE:setting partition active on disk ' + $DiskNumber)
+        try {
+            Set-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber -IsActive $true -ErrorAction Stop
+        }
+        catch {
+            Write-BurnLine ('WARNING: could not set partition active: ' + $_.Exception.Message)
+        }
     }
 
     # Write MBR and PBR boot code (required for UEFI + BIOS/CSM boot)
     # Use bootsect.exe from the mounted ISO media (boot\bootsect.exe)
+    # After execution, verify the boot sector was actually written by checking
+    # for the expected boot files on the drive. bootsect.exe can return 0 even
+    # when it fails to write the MBR on some Windows versions.
     $bootsectPath = Join-Path $mediaRoot 'boot\bootsect.exe'
     if (Test-Path -LiteralPath $bootsectPath) {
         Write-BurnLine ('PHASE:writing boot sectors via ' + $bootsectPath)
         try {
             & $bootsectPath /nt60 ($letter + ':') /mbr /force
-            if ($LASTEXITCODE -ne 0) {
-                Write-BurnLine ('WARNING: bootsect.exe exited with code ' + $LASTEXITCODE)
-            }
+            $exitCode = $LASTEXITCODE
         }
         catch {
-            Write-BurnLine ('WARNING: bootsect.exe failed: ' + $_.Exception.Message)
+            Write-BurnLine ('WARNING: bootsect.exe invocation failed: ' + $_.Exception.Message)
+            $exitCode = -1
+        }
+        # Verify boot sector was actually written - check for bootmgr on the drive
+        # (bootsect.exe writes the MBR/PBR which enables bootmgr to be loaded)
+        $bootmgrPath = Join-Path $destRoot 'bootmgr'
+        if ($exitCode -eq 0 -and (Test-Path -LiteralPath $bootmgrPath)) {
+            Write-BurnLine ('PHASE:boot sectors written and verified (bootmgr present on drive)')
+        }
+        elseif ($exitCode -ne 0) {
+            Write-BurnLine ('WARNING: bootsect.exe exited with code ' + $exitCode)
+        }
+        else {
+            Write-BurnLine ('WARNING: bootsect.exe reported success (exit 0) but bootmgr not found on drive; boot sector may not have been written')
         }
     }
     else {

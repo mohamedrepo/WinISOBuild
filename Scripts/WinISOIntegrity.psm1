@@ -313,7 +313,10 @@ function Test-WinISOPackageContainer {
         $bytes = [long](Get-Item -LiteralPath $Path -ErrorAction Stop).Length
         $stream = [System.IO.File]::OpenRead($Path)
         try {
-            # Five bytes: MSCF is four, MSWIM is five.
+            # Read 5 bytes to detect both MSWIM (5 bytes: 4D 53 57 49 4D) and
+            # MSCF (4 bytes: 4D 53 43 46). The 5th byte for MSCF is the next
+            # byte of the CAB header; the pattern '4d534346*' correctly matches
+            # MSCF followed by any 5th byte.
             for ($i = 0; $i -lt 5; $i++) {
                 $b = $stream.ReadByte()
                 if ($b -lt 0) { break }

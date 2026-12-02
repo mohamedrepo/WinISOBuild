@@ -2107,12 +2107,37 @@ function Expand-WinISOMsuToCab {
     return $cab.FullName
 }
 
+<#
+.SYNOPSIS
+    Stages a package and its checkpoint siblings in a clean folder for DISM servicing.
+
+.DESCRIPTION
+    Starting with Windows 11 24H2, DISM discovers checkpoint cumulative updates from the
+    folder that holds the target package. This function creates a staging directory per KB,
+    hard-links the target package and all checkpoint siblings (from the download manifest
+    or the 24H2+ baseline KB5043080) into it, and returns the staged target path.
+    Hard links avoid a second copy on the same volume; if source and destination are on
+    different volumes, the function falls back to copying and logs the reason.
+
+.PARAMETER Workspace
+    Root workspace directory (contains Updates\, Reports\, Work\ directories).
+
+.PARAMETER Kb
+    Knowledge Base identifier (e.g., "KB5043080") used to name the staging folder.
+
+.PARAMETER PackagePath
+    Full path to the target .msu/.cab package file to stage.
+
+.PARAMETER LogPath
+    Optional path to a log file for progress lines.
+
+.EXAMPLE
+    $staged = New-WinISOPackageStage -Workspace 'D:\WimMount' -Kb 'KB5043080' -PackagePath 'D:\WimMount\Updates\windows10.0-kb5043080-x64.msu' -LogPath 'D:\WimMount\Logs\stage.log'
+
+.EXAMPLE
+    $staged = New-WinISOPackageStage -Workspace $ws -Kb $kb -PackagePath $pkgPath
+#>
 function New-WinISOPackageStage {
-    # Stages one package and the checkpoint packages the catalog lists for the
-    # same KB in a clean folder. Starting with Windows 11 24H2, DISM discovers
-    # checkpoint cumulative updates from the folder that holds the target
-    # package; leaving unrelated MSUs in that folder lets it process packages
-    # that were not selected. Hard links avoid a second copy on the same volume.
     param(
         [string]$Workspace,
         [string]$Kb,
@@ -2124,6 +2149,17 @@ function New-WinISOPackageStage {
     Get-ChildItem -LiteralPath $stageDir -File -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
     }
+
+    # Detect cross-volume upfront to log the fallback reason explicitly.
+    # Hard links only work on the same volume; if Updates and Work are on
+    # different drives (e.g., D: vs C:), we must copy and should tell the user.
+    $srcRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($PackagePath))
+    $dstRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($stageDir))
+    $crossVolume = -not ($srcRoot -ieq $dstRoot)
+    if ($crossVolume -and $LogPath) {
+        Add-WinISOLogLine -Path $LogPath -Line ('Cross-volume staging detected: source on ' + $srcRoot + ', stage on ' + $dstRoot + '; falling back to copy for ' + $Kb)
+    }
+
     $link = {
         param([string]$Source)
         $dest = Join-Path $stageDir ([System.IO.Path]::GetFileName($Source))
@@ -2132,6 +2168,7 @@ function New-WinISOPackageStage {
             [void](New-Item -ItemType HardLink -Path $dest -Target $Source -ErrorAction Stop)
         }
         catch {
+            if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('Hard link failed for ' + [System.IO.Path]::GetFileName($Source) + ' (' + $_.Exception.Message + '); copying instead') }
             Copy-Item -LiteralPath $Source -Destination $dest -Force
         }
         return $dest
@@ -2157,10 +2194,24 @@ function New-WinISOPackageStage {
         }
     }
     if ($siblings -eq 0) {
-        # The 24H2+ baseline checkpoint is KB5043080. Staging it is safe: DISM
-        # treats it as a checkpoint source, not as a target package.
+        # Try to read the baseline checkpoint KB from the download manifest metadata.
+        # The manifest may contain a 'baselineCheckpointKb' field (e.g., "KB5043080"
+        # for Windows 11 24H2). If absent, fall back to the known 24H2+ baseline
+        # KB5043080 but warn that this is a hardcoded fallback.
+        $baselineKb = $null
+        if (Test-Path -LiteralPath $downloadManifest) {
+            try {
+                $dl = Get-Content -LiteralPath $downloadManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($dl.baselineCheckpointKb) { $baselineKb = [string]$dl.baselineCheckpointKb }
+            }
+            catch { }
+        }
+        if (-not $baselineKb) {
+            $baselineKb = 'KB5043080'
+            if ($LogPath) { Add-WinISOLogLine -Path $LogPath -Line ('WARNING: no baselineCheckpointKb in download manifest; falling back to hardcoded 24H2+ baseline ' + $baselineKb + '. Future releases should record the correct baseline in the manifest.') }
+        }
         $updatesDir = Join-Path $Workspace 'Updates'
-        $baseline = @(Get-ChildItem -LiteralPath $updatesDir -Filter '*kb5043080*.msu' -File -ErrorAction SilentlyContinue)
+        $baseline = @(Get-ChildItem -LiteralPath $updatesDir -Filter ('*' + $baselineKb + '*.msu') -File -ErrorAction SilentlyContinue)
         foreach ($b in $baseline) {
             if ([System.IO.Path]::GetFullPath($b.FullName) -ieq [System.IO.Path]::GetFullPath($PackagePath)) { continue }
             [void](& $link $b.FullName)
@@ -2545,9 +2596,21 @@ function Invoke-WinISOServiceImage {
                     }
                     $cabPath = ''
                     if ($container.Kind -eq 'WIM') {
-                        if ([int]$pkg.Revision -gt 0) {
+                        # Stage WIM packages with their checkpoint siblings. The baseline
+                        # checkpoint (e.g., KB5043080 for 24H2+) has revision 0, so we must
+                        # also stage when the package IS the baseline or when checkpoint
+                        # siblings are discoverable from the manifest. New-WinISOPackageStage
+                        # handles the fallback to the manifest's baselineCheckpointKb.
+                        $isBaseline = ([int]$pkg.Revision -eq 0)
+                        $shouldStage = ([int]$pkg.Revision -gt 0) -or $isBaseline
+                        if ($shouldStage) {
                             $cabPath = New-WinISOPackageStage -Workspace $full -Kb ([string]$pkg.Kb) -PackagePath ([string]$pkg.Path) -LogPath $log
-                            $r.Steps.Add('Staged ' + $pkg.Kb + ' with its checkpoint package(s) for DISM checkpoint discovery.')
+                            if ($isBaseline) {
+                                $r.Steps.Add('Staged baseline checkpoint ' + $pkg.Kb + ' with its checkpoint package(s) for DISM checkpoint discovery.')
+                            }
+                            else {
+                                $r.Steps.Add('Staged ' + $pkg.Kb + ' with its checkpoint package(s) for DISM checkpoint discovery.')
+                            }
                         }
                         else {
                             $cabPath = [string]$pkg.Path

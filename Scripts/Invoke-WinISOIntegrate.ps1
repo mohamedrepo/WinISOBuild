@@ -96,15 +96,81 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
 # A .msu is normally a CAB. On Windows 11 24H2 and later a cumulative
 # update is itself a WIM-based package (MSWIM) that DISM applies directly, so
 # those are accepted here; older releases refuse them. Checkpoint discovery for
-# such packages is handled by Invoke-WinISOServiceImage, which stages the
-# checkpoint siblings in a clean folder.
+# such packages requires staging the checkpoint siblings in a clean folder so
+# DISM discovers only the intended checkpoint chain. We replicate the staging
+# logic from Invoke-WinISOServiceImage here for standalone use.
+$stageDir = Join-Path $Work 'stage'
+if (-not (Test-Path -LiteralPath $stageDir)) { [void](New-Item -ItemType Directory -Path $stageDir -Force) }
+$stagedPackages = @()
 foreach ($pkg in $Packages) {
     $container = Test-WinISOPackageContainer -Path ([string]$pkg) -AllowWimPackage
     if (-not $container.Ok) {
         Log ('CONTAINER ERROR: ' + $container.Detail)
         throw ('refusing to integrate ' + (Split-Path $pkg -Leaf) + ': ' + $container.Detail)
     }
+    $pkgPath = [string]$pkg
+    if ($container.Kind -eq 'WIM') {
+        # Stage WIM package with its checkpoint siblings for DISM discovery.
+        # Extract KB from filename (assumes standard naming with KBxxxxxx).
+        $kbMatch = [regex]::Match([System.IO.Path]::GetFileName($pkg), '(?i)kb(\d+)')
+        $kb = if ($kbMatch.Success) { 'KB' + $kbMatch.Groups[1].Value } else { 'UNKNOWN' }
+        $kbStageDir = Join-Path $stageDir $kb
+        if (-not (Test-Path -LiteralPath $kbStageDir)) { [void](New-Item -ItemType Directory -Path $kbStageDir -Force) }
+        Get-ChildItem -LiteralPath $kbStageDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+        # Hard link or copy the target package.
+        $dest = Join-Path $kbStageDir ([System.IO.Path]::GetFileName($pkg))
+        try {
+            [void](New-Item -ItemType HardLink -Path $dest -Target $pkg -ErrorAction Stop)
+        }
+        catch {
+            Copy-Item -LiteralPath $pkg -Destination $dest -Force
+        }
+        # Stage checkpoint siblings from download manifest if available.
+        $manifestPath = Join-Path (Split-Path -Parent ([System.IO.Path]::GetFullPath($UpdatesDir))) 'Reports\DOWNLOAD-MANIFEST.json'
+        if (Test-Path -LiteralPath $manifestPath) {
+            try {
+                $dl = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($f in @($dl.files)) {
+                    if ([string]$f.kb -ne $kb) { continue }
+                    if (-not $f.file) { continue }
+                    $src = Join-Path (Join-Path (Split-Path -Parent ([System.IO.Path]::GetFullPath($UpdatesDir))) 'Updates') ([string]$f.file)
+                    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+                    if ([System.IO.Path]::GetFullPath($src) -ieq [System.IO.Path]::GetFullPath($pkg)) { continue }
+                    $sibDest = Join-Path $kbStageDir ([System.IO.Path]::GetFileName($src))
+                    try {
+                        [void](New-Item -ItemType HardLink -Path $sibDest -Target $src -ErrorAction Stop)
+                    }
+                    catch {
+                        Copy-Item -LiteralPath $src -Destination $sibDest -Force
+                    }
+                }
+            }
+            catch { }
+        }
+        # Fallback: try to find baseline checkpoint KB5043080 (24H2+ baseline)
+        $sibCount = @(Get-ChildItem -LiteralPath $kbStageDir -File -ErrorAction SilentlyContinue).Count - 1
+        if ($sibCount -eq 0) {
+            $updatesDir = Join-Path (Split-Path -Parent ([System.IO.Path]::GetFullPath($UpdatesDir))) 'Updates'
+            $baseline = @(Get-ChildItem -LiteralPath $updatesDir -Filter '*kb5043080*.msu' -File -ErrorAction SilentlyContinue)
+            foreach ($b in $baseline) {
+                if ([System.IO.Path]::GetFullPath($b.FullName) -ieq [System.IO.Path]::GetFullPath($pkg)) { continue }
+                $bDest = Join-Path $kbStageDir ([System.IO.Path]::GetFileName($b.FullName))
+                try {
+                    [void](New-Item -ItemType HardLink -Path $bDest -Target $b.FullName -ErrorAction Stop)
+                }
+                catch {
+                    Copy-Item -LiteralPath $b.FullName -Destination $bDest -Force
+                }
+            }
+        }
+        $pkgPath = $dest
+        Log ('Staged ' + $kb + ' with checkpoint sibling(s) in ' + $kbStageDir)
+    }
+    $stagedPackages += $pkgPath
 }
+$Packages = $stagedPackages
 
 if ($DryRun) { Log 'DryRun: packages verified, stopping before mount'; exit 0 }
 
