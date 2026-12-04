@@ -2289,7 +2289,8 @@ function Invoke-WinISOServiceImage {
         [switch]$RunCleanup,
         [switch]$ResetBase,
         [switch]$RequireAllUpdates,
-        [switch]$IncludeOptional
+        [switch]$IncludeOptional,
+        [switch]$CleanupAfterServicing
     )
     $r = Get-WinISOResult -Phase 4 -Name 'Image servicing'
     $log = New-WinISOLogPath -Workspace $Workspace -Tag 'Phase4-ImageServicing'
@@ -2853,6 +2854,41 @@ function Invoke-WinISOServiceImage {
             $r.Status = 'Succeeded'
             $r.Summary = 'Servicing succeeded for index(es) ' + ($targetIndexes -join ', ') + ': ' + $appliedPackages + ' package(s) applied, ' + $addedDrivers + ' driver package(s) added; WIM verified after commit.'
         }
+
+        # Mid-build cleanup: run StartComponentCleanup on the serviced WIM to reclaim space.
+        # This operates on the mounted image that was committed, shrinking it for storage.
+        # Note: installedBuild is only defined when packages were actually applied.
+        if ($CleanupAfterServicing -and $r.Status -eq 'Succeeded') {
+            # For mid-build cleanup, we need at least one index in imageResults
+            if ($imageResults.Count -gt 0) {
+                $lastImg = $imageResults[$imageResults.Count - 1]
+                if ($lastImg.Health -match 'CheckHealth OK') {
+                    $cleanupMountDir = Join-Path $full 'Mount\phase4-cleanup'
+                    if (-not (Test-Path -LiteralPath $cleanupMountDir)) {
+                        [void](New-Item -ItemType Directory -Path $cleanupMountDir -Force)
+                    }
+                    # Mount the servicing WIM for cleanup
+                    $cleanupMount = Invoke-WinISODism -Arguments @('/English', ('/ImageFile:' + $installWim), ('/Index:' + $lastImg.Index), ('/MountDir:' + $cleanupMountDir)) -TimeoutSeconds 600 -LogPath $log
+                    if ($cleanupMount.ExitCode -eq 0) {
+                        $cleanupArgs = @('/English', ('/Image:' + $cleanupMountDir), '/Cleanup-Image', '/StartComponentCleanup')
+                        if ($ResetBase) { $cleanupArgs += '/ResetBase' }
+                        $cleanupResult = Invoke-WinISODism -Arguments $cleanupArgs -TimeoutSeconds 1800 -LogPath $log
+                        if ($cleanupResult.ExitCode -eq 0) {
+                            Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: StartComponentCleanup completed on index ' + $lastImg.Index)
+                            $r.Steps.Add('Mid-build cleanup: StartComponentCleanup on index ' + $lastImg.Index + ' (exit 0)')
+                        }
+                        else {
+                            Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: StartComponentCleanup failed (exit ' + $cleanupResult.ExitCode + ')')
+                            $r.Steps.Add('Mid-build cleanup: failed on index ' + $lastImg.Index + ' (exit ' + $cleanupResult.ExitCode + ')')
+                        }
+                        # Unmount and commit cleanup changes
+                        $cleanupUnmount = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $cleanupMountDir), '/Commit') -TimeoutSeconds 600 -LogPath $log
+                        Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: unmounted with commit (exit ' + $cleanupUnmount.ExitCode + ')')
+                    }
+                }
+            }
+        }
+
         $r.DurationSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
         return $r
     }

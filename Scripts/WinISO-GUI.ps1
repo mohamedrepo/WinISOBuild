@@ -48,6 +48,8 @@ $script:DetectedRevision = 0
 $script:DetectedEdition  = ''
 $script:OutNameAuto      = $true   # output name follows the detected/new build
 $script:SuppressOutEdit  = $false  # set while the GUI writes the name itself
+$script:CurrentPhase     = 0      # current phase being processed (for progress bar)
+$script:TotalPhases      = 10     # total phases in the workflow
 
 # ---------------------------------------------------------------------------
 # Argument builder (pure - used by the GUI and by -SelfTest)
@@ -70,7 +72,8 @@ function New-WinISOOrchestratorArgs {
         [switch]$RunResetBase,
         [switch]$IncludeOptional,
         [switch]$Force,
-        [int[]]$SkipPhase = @()
+        [int[]]$SkipPhase = @(),
+        [switch]$CleanupAfterServicing
     )
     $a = @()
     $a += '-NoProfile'; $a += '-ExecutionPolicy'; $a += 'Bypass'
@@ -92,6 +95,7 @@ function New-WinISOOrchestratorArgs {
     if ($IncludeOptional) { $a += '-IncludeOptional' }
     if ($Force) { $a += '-Force' }
     if ($SkipPhase -and $SkipPhase.Count -gt 0) { $a += '-SkipPhase'; $a += (($SkipPhase | ForEach-Object { [string]$_ }) -join ',') }
+    if ($CleanupAfterServicing) { $a += '-CleanupAfterServicing' }
     return ,$a
 }
 
@@ -280,6 +284,10 @@ function Invoke-WinISOSelfTest {
     if ($a2 -notcontains '-KeepBuildBackup') { $problems += 'arg builder missing -KeepBuildBackup' }
     if ($a2 -notcontains '-CleanupUpdates') { $problems += 'arg builder missing -CleanupUpdates' }
 
+    # Test -CleanupAfterServicing parameter
+    $a4 = New-WinISOOrchestratorArgs -Workspace 'D:\WimMount' -TargetPhase 4 -CleanupAfterServicing
+    if ($a4 -notcontains '-CleanupAfterServicing') { $problems += 'arg builder missing -CleanupAfterServicing' }
+
     # Not keeping the backup is the orchestrator's default, so asking for that
     # must not invent a flag for it.
     $a3 = New-WinISOOrchestratorArgs -Workspace 'D:\WimMount' -CleanupWorkspace
@@ -291,6 +299,10 @@ function Invoke-WinISOSelfTest {
     $orchTokens = $null; $orchErrors = $null
     $orchAst = [System.Management.Automation.Language.Parser]::ParseFile($script:Orchestrator, [ref]$orchTokens, [ref]$orchErrors)
     $orchParams = @($orchAst.ParamBlock.Parameters | ForEach-Object { '-' + $_.Name.VariablePath.UserPath })
+
+    # Test that -CleanupAfterServicing appears on orchestrator (must be after $orchAst is defined)
+    if ($orchParams -notcontains '-CleanupAfterServicing') { $problems += 'orchestrator missing -CleanupAfterServicing parameter' }
+
     foreach ($emitted in @($a2, $a3)) {
         $start = [array]::IndexOf([object[]]$emitted, [string]$script:Orchestrator)
         for ($i = $start + 1; $i -lt $emitted.Count; $i++) {
@@ -416,7 +428,7 @@ $tbl.RowCount = 8
 [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 180)))  # 2. Editions + 3. Updates
 [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 112)))  # 4. Drivers + 5. Profile
 [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 108)))  # 6. OOBE
-[void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 165)))  # 7. Output
+[void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 210)))  # 7. Output
 [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 200)))  # ADK / USB / Actions
 [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))   # Log
 [void]$tbl.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 26)))   # Status
@@ -561,7 +573,7 @@ Add-Cell $grpOb 3 0 2
 # ===== ROW 4: 7. Output =====
 $grpOut = New-Object System.Windows.Forms.GroupBox
 $grpOut.Text = '7. Output'; $grpOut.Dock = 'Fill'
-$grpOut.Size = New-Object System.Drawing.Size(1142, 159)
+$grpOut.Size = New-Object System.Drawing.Size(1142, 210)
 $lblOutName = New-Object System.Windows.Forms.Label; $lblOutName.Text = 'Output ISO name'; $lblOutName.AutoSize = $true; $lblOutName.Location = '14,22'
 $txtOut = New-Object System.Windows.Forms.TextBox
 $txtOut.Location = '128,19'; $txtOut.Size = New-Object System.Drawing.Size(420, 23)
@@ -591,10 +603,22 @@ $chkKeepBackup = New-Object System.Windows.Forms.CheckBox
 $chkKeepBackup.Text = 'Keep backup (Backup\install.wim.pre-servicing)'; $chkKeepBackup.AutoSize = $true; $chkKeepBackup.Location = '250,128'
 $chkCleanupUpd = New-Object System.Windows.Forms.CheckBox
 $chkCleanupUpd.Text = 'Clean downloaded updates'; $chkCleanupUpd.AutoSize = $true; $chkCleanupUpd.Location = '550,128'
+
+# ----- New: Mid-build cleanup and phase progress controls -----
+$chkMidCleanup = New-Object System.Windows.Forms.CheckBox
+$chkMidCleanup.Text = 'Clean WIM storage after servicing (Phase 4)'; $chkMidCleanup.AutoSize = $true; $chkMidCleanup.Location = '14,152'
+$lblPhaseProgress = New-Object System.Windows.Forms.Label
+$lblPhaseProgress.Text = 'Phase: 0/10'; $lblPhaseProgress.AutoSize = $true; $lblPhaseProgress.Location = '400,152'
+$progPhase = New-Object System.Windows.Forms.ProgressBar
+$progPhase.Style = 'Continuous'; $progPhase.Maximum = 100; $progPhase.Visible = $false
+$progPhase.Location = '490,148'; $progPhase.Size = New-Object System.Drawing.Size(180, 16)
+$lblPhasePct = New-Object System.Windows.Forms.Label
+$lblPhasePct.Text = ''; $lblPhasePct.AutoSize = $true; $lblPhasePct.Location = '680,152'
+$lblPhasePct.Font = New-Object System.Drawing.Font('Segoe UI', 8, [System.Drawing.FontStyle]::Italic)
 $lblHashVal = New-Object System.Windows.Forms.Label
-$lblHashVal.Text = ''; $lblHashVal.AutoSize = $true; $lblHashVal.Location = '14,152'
+$lblHashVal.Text = ''; $lblHashVal.AutoSize = $true; $lblHashVal.Location = '14,176'
 $lblHashVal.Font = New-Object System.Drawing.Font('Consolas', 8)
-$grpOut.Controls.AddRange(@($lblOutName, $txtOut, $lblOutHint, $lblLastApplied, $lblLastAppliedVal, $btnCopySummary, $btnVerify, $btnHashCopy, $lblLastAppliedHint, $chkCleanup, $chkAnswer, $chkCleanupWs, $chkKeepBackup, $chkCleanupUpd, $lblHashVal))
+$grpOut.Controls.AddRange(@($lblOutName, $txtOut, $lblOutHint, $lblLastApplied, $lblLastAppliedVal, $btnCopySummary, $btnVerify, $btnHashCopy, $lblLastAppliedHint, $chkCleanup, $chkAnswer, $chkCleanupWs, $chkKeepBackup, $chkCleanupUpd, $chkMidCleanup, $lblPhaseProgress, $progPhase, $lblPhasePct, $lblHashVal))
 Add-Cell $grpOut 4 0 2
 
 # ===== ROW 5: ADK | USB | Actions =====
@@ -1217,7 +1241,8 @@ function Start-Run {
             -RunCleanup:([bool]$chkCleanup.Checked) -RunResetBase:([bool]$chkCleanup.Checked) `
             -CleanupWorkspace:([bool]$chkCleanupWs.Checked) -KeepBuildBackup:([bool]$chkKeepBackup.Checked) `
             -CleanupUpdates:([bool]$chkCleanupUpd.Checked) `
-            -IncludeOptional:([bool]$chkOpt.Checked) -Force:$force
+            -IncludeOptional:([bool]$chkOpt.Checked) -Force:$force `
+            -CleanupAfterServicing:([bool]$chkMidCleanup.Checked)
 
     $logDir = Join-Path $env:TEMP ('winiso-gui-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     [void](New-Item -ItemType Directory -Path $logDir -Force)
@@ -1954,6 +1979,16 @@ function Show-GuiChildLog {
                     $lblUpProg.Text = ('Downloaded ' + $Matches[1] + ' package file(s).')
                     $progUp.Value = 100
                 }
+                elseif ($t -match '^Phase (\d+) \((.+)\): running\.\.\.$') {
+                    # Update phase progress: $script:CurrentPhase tracks current phase number
+                    $script:CurrentPhase = [int]$Matches[1]
+                    $script:CurrentPhaseName = $Matches[2]
+                    $lblPhaseProgress.Text = ('Phase ' + $script:CurrentPhase + '/10: ' + $Matches[2])
+                    $lblPhasePct.Text = ($script:CurrentPhase * 10 + "%")
+                    $progPhase.Value = ($script:CurrentPhase * 10)
+                    $progPhase.Visible = $true
+                    $lblPhasePct.Visible = $true
+                }
                 else {
                     Add-Log $t
                 }
@@ -1980,6 +2015,9 @@ $script:TailTimer.Add_Tick({
         $script:TailTimer.Stop()
         $progUp.Visible = $false
         $lblUpProg.Text = ''
+        $progPhase.Visible = $false
+        $lblPhasePct.Visible = $false
+        $lblPhaseProgress.Text = 'Phase: 0/10'
         Add-Log ('[gui] child exited with code ' + $script:Child.ExitCode)
         if ($script:Child.ExitCode -eq 3) {
             Add-Log '[gui] stopped at a stage boundary on request; the running stage finished and unmounted, so no image is left mounted. Resume build continues from the checkpoint.'
@@ -2045,6 +2083,7 @@ if ($NoShow) {
     $expected = [ordered]@{
         grpSrc = $grpSrc; grpEd = $grpEd; grpUp = $grpUp; grpDrv = $grpDrv; grpPf = $grpPf
         grpOb = $grpOb; grpOut = $grpOut; grpLog = $grpLog; actRow = $actRow; status = $status
+        chkMidCleanup = $chkMidCleanup; lblPhaseProgress = $lblPhaseProgress; progPhase = $progPhase; lblPhasePct = $lblPhasePct; lblHashVal = $lblHashVal
     }
     foreach ($k in $expected.Keys) {
         if (-not ($desc -contains $expected[$k])) { $missing += ('control not attached to the form: ' + $k) }

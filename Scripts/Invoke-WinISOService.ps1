@@ -47,6 +47,7 @@ param(
     [switch]$CleanupWorkspace,
     [switch]$KeepBuildBackup,
     [switch]$CleanupUpdates,
+    [switch]$CleanupAfterServicing,
     [switch]$Force,
     [switch]$DryRun,
     [string[]]$SkipPhase = @(),
@@ -201,6 +202,7 @@ try {
                 if ($ImageIndexes) { $par.ImageIndexes = $ImageIndexes }
                 $par.RunCleanup = [bool]$RunCleanup
                 $par.ResetBase = [bool]$ResetBase
+                $par.CleanupAfterServicing = [bool]$CleanupAfterServicing
                 $par.IncludeOptional = [bool]$IncludeOptional
             }
             5 {
