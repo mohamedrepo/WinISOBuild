@@ -1984,7 +1984,7 @@ function Show-GuiChildLog {
                     $script:CurrentPhase = [int]$Matches[1]
                     $script:CurrentPhaseName = $Matches[2]
                     $lblPhaseProgress.Text = ('Phase ' + $script:CurrentPhase + '/10: ' + $Matches[2])
-                    $lblPhasePct.Text = ($script:CurrentPhase * 10 + "%")
+                    $lblPhasePct.Text = "$($script:CurrentPhase * 10)%"
                     $progPhase.Value = ($script:CurrentPhase * 10)
                     $progPhase.Visible = $true
                     $lblPhasePct.Visible = $true
