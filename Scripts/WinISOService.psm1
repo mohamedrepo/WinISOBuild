@@ -2868,7 +2868,7 @@ function Invoke-WinISOServiceImage {
                         [void](New-Item -ItemType Directory -Path $cleanupMountDir -Force)
                     }
                     # Mount the servicing WIM for cleanup
-                    $cleanupMount = Invoke-WinISODism -Arguments @('/English', ('/ImageFile:' + $installWim), ('/Index:' + $lastImg.Index), ('/MountDir:' + $cleanupMountDir)) -TimeoutSeconds 600 -LogPath $log
+                    $cleanupMount = Invoke-WinISODism -Arguments @('/English', '/Mount-Image', ('/ImageFile:' + $installWim), ('/Index:' + $lastImg.Index), ('/MountDir:' + $cleanupMountDir)) -TimeoutSeconds 600 -LogPath $log
                     if ($cleanupMount.ExitCode -eq 0) {
                         $cleanupArgs = @('/English', ('/Image:' + $cleanupMountDir), '/Cleanup-Image', '/StartComponentCleanup')
                         if ($ResetBase) { $cleanupArgs += '/ResetBase' }
