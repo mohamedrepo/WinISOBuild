@@ -687,9 +687,14 @@ try {
         Write-BuildStatus -Stage 'compress-esd' -Percent 68
         $esdPath = Join-Path $media 'sources\install.esd'
         if (Test-Path -LiteralPath $esdPath) { Remove-Item -LiteralPath $esdPath -Force }
-        $enc = Invoke-Dism -Arguments @('/English', '/Export-Image', ('/SourceImageFile:' + $srcWim), ('/SourceIndex:1'), ('/DestinationImageFile:' + $esdPath), '/Compress:recovery')
-        if ($enc.Code -ne 0 -or -not (Test-Path -LiteralPath $esdPath)) {
-            throw ('Could not re-encode the image as install.esd (exit ' + $enc.Code + ').')
+        # DISM exports one source index per call and appends to an existing
+        # destination, so loop over every index the media export kept. Exporting
+        # only index 1 would silently drop the other editions from the ISO.
+        foreach ($im in $images) {
+            $enc = Invoke-Dism -Arguments @('/English', '/Export-Image', ('/SourceImageFile:' + $srcWim), ('/SourceIndex:' + [int]$im.index), ('/DestinationImageFile:' + $esdPath), '/Compress:recovery')
+            if ($enc.Code -ne 0 -or -not (Test-Path -LiteralPath $esdPath)) {
+                throw ('Could not re-encode image index ' + [int]$im.index + ' as install.esd (exit ' + $enc.Code + ').')
+            }
         }
         $wimGb = [math]::Round((Get-Item -LiteralPath $srcWim).Length / 1GB, 2)
         $esdGb = [math]::Round((Get-Item -LiteralPath $esdPath).Length / 1GB, 2)
