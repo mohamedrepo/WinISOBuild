@@ -216,6 +216,18 @@ Describe 'unattend.xml validation' {
         [System.IO.File]::WriteAllText($path, 'this is not xml')
         (Test-WinUnattendDocument -Path $path).Ok | Should Be $false
     }
+
+    It 'rejects an AutoLogon block whose Username is empty' {
+        $path = Join-Path $script:temp 'unattend-empty-logon.xml'
+        & (Join-Path $script:root 'New-UnattendXml.ps1') -OutputPath $path `
+          -LocalAccountName 'labuser' -LocalAccountPassword 'ChangeMe123!' -AutoLogon | Out-Null
+        $text = [string](Get-Content -LiteralPath $path -Raw -Encoding UTF8)
+        $text = $text -replace '<Username>labuser</Username>', '<Username></Username>'
+        [System.IO.File]::WriteAllText($path, $text)
+        $check = Test-WinUnattendDocument -Path $path
+        $check.Ok | Should Be $false
+        ($check.Problems -join '; ') | Should Match 'AutoLogon entry has no Username'
+    }
 }
 
 Describe 'Build profile' {

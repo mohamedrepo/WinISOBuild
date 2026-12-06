@@ -104,6 +104,45 @@ Describe 'USB burner' {
     }
 }
 
+Describe 'Workspace initializer' {
+    It 'writes nothing under -WhatIf' {
+        $ws = Join-Path $env:TEMP ('winiso-whatif-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $r = Invoke-WinISOChildScript -ScriptPath (Join-Path $script:root 'Initialize-WorkSpace.ps1') `
+                 -ScriptArgs @('-Workspace', $ws, '-WhatIf')
+            $r.ExitCode | Should Be 0
+            (Test-Path -LiteralPath $ws) | Should Be $false
+        }
+        finally { Remove-Item -LiteralPath $ws -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    It 'creates the directory layout and STATE.json on a real run' {
+        $ws = Join-Path $env:TEMP ('winiso-init-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $r = Invoke-WinISOChildScript -ScriptPath (Join-Path $script:root 'Initialize-WorkSpace.ps1') `
+                 -ScriptArgs @('-Workspace', $ws)
+            $r.ExitCode | Should Be 0
+            (Test-Path -LiteralPath (Join-Path $ws 'State\STATE.json')) | Should Be $true
+            (Test-Path -LiteralPath (Join-Path $ws 'Output')) | Should Be $true
+        }
+        finally { Remove-Item -LiteralPath $ws -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Describe 'Unattend AutoLogon guard' {
+    It 'refuses -AutoLogon without a local account name' {
+        $path = Join-Path $env:TEMP ('winiso-autologon-' + [guid]::NewGuid().ToString('N') + '.xml')
+        try {
+            $r = Invoke-WinISOChildScript -ScriptPath (Join-Path $script:root 'New-UnattendXml.ps1') `
+                 -ScriptArgs @('-OutputPath', $path, '-AutoLogon')
+            $r.ExitCode | Should Be 1
+            $r.StdErr | Should Match 'AutoLogon requires -LocalAccountName'
+            (Test-Path -LiteralPath $path) | Should Be $false
+        }
+        finally { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 Describe 'Entry point self tests' {
     It 'WinISO-GUI.ps1 -SelfTest succeeds' {
         $r = Invoke-WinISOChildScript -ScriptPath (Join-Path $script:root 'WinISO-GUI.ps1') -ScriptArgs @('-SelfTest')
