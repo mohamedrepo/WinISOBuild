@@ -1982,12 +1982,16 @@ function Show-GuiChildLog {
                 elseif ($t -match '^Phase (\d+) \((.+)\): running\.\.\.$') {
                     # Update phase progress: $script:CurrentPhase tracks current phase number
                     $script:CurrentPhase = [int]$Matches[1]
-                    $script:CurrentPhaseName = $Matches[2]
-                    $lblPhaseProgress.Text = ('Phase ' + $script:CurrentPhase + '/10: ' + $Matches[2])
-                    $lblPhasePct.Text = "$($script:CurrentPhase * 10)%"
-                    $progPhase.Value = ($script:CurrentPhase * 10)
+                    $phaseName = [string]$Matches[2]
+                    $phasePercent = [math]::Min(100, $script:CurrentPhase * (100 / $script:TotalPhases))
+                    $lblPhaseProgress.Text = ('Phase ' + $script:CurrentPhase + '/' + $script:TotalPhases + ': ' + $phaseName)
+                    $lblPhasePct.Text = "$phasePercent%"
+                    $progPhase.Value = [int]$phasePercent
                     $progPhase.Visible = $true
                     $lblPhasePct.Visible = $true
+                    # Keep the phase line in the log pane; the progress controls
+                    # above are an addition, not a replacement for the text.
+                    Add-Log $t
                 }
                 else {
                     Add-Log $t
