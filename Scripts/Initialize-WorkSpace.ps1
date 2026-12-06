@@ -45,18 +45,20 @@ if (-not $NoState) {
         Write-Verbose ('STATE.json already exists; leaving it untouched: ' + $statePath)
     }
     else {
-        $state = [ordered]@{
-            phase           = 0
-            status          = 'idle'
-            completed_steps = @()
-            failed_steps    = @()
-            artifacts       = @{}
-            errors          = @()
-            next_action     = 'Phase 1 (environment audit) has not been run yet. Run Scripts\Invoke-WinISOService.ps1 -TargetPhase 1.'
+        if ($PSCmdlet.ShouldProcess($statePath, 'Write initial STATE.json')) {
+            $state = [ordered]@{
+                phase           = 0
+                status          = 'idle'
+                completed_steps = @()
+                failed_steps    = @()
+                artifacts       = @{}
+                errors          = @()
+                next_action     = 'Phase 1 (environment audit) has not been run yet. Run Scripts\Invoke-WinISOService.ps1 -TargetPhase 1.'
+            }
+            $json = $state | ConvertTo-Json -Depth 10
+            [System.IO.File]::WriteAllText($statePath, $json, (New-Object System.Text.UTF8Encoding($false)))
+            $stateInitialized = $true
         }
-        $json = $state | ConvertTo-Json -Depth 10
-        [System.IO.File]::WriteAllText($statePath, $json, (New-Object System.Text.UTF8Encoding($false)))
-        $stateInitialized = $true
     }
 }
 
