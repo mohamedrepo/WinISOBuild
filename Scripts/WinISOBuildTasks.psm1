@@ -456,8 +456,11 @@ function Invoke-WinISOIndexServicing {
 
         Write-TaskLog -Log $Log -Message 'STAGE 7/9 committing the image'
         $un = Invoke-TaskDism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $MountDir), '/Commit') -LogFile $LogFile -Log $Log -DismPath $DismPath
+        # Keep $mounted true until the commit is known to have succeeded: a
+        # failed commit can leave the mount attached, and the catch block must
+        # still try /Discard instead of assuming it was released.
+        if ($un.Code -ne 0) { throw ('Unmount/Commit failed for index ' + $ImageIndex + ' (exit ' + $un.Code + '); see ' + $LogFile + '.') }
         $mounted = $false
-        if ($un.Code -ne 0) { throw ('Unmount/Commit failed for index ' + $ImageIndex + ' (exit ' + $un.Code + '). The image may be left mounted at ' + $MountDir + '.') }
         $committed = $true
         Write-TaskLog -Log $Log -Message '  committed'
 
@@ -556,8 +559,10 @@ function Invoke-WinISOBootWimServicing {
         }
 
         $un = Invoke-TaskDism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $MountDir), '/Commit') -LogFile $LogFile -Log $Log -DismPath $DismPath
+        # As above: a failed commit may still hold the mount, so let the catch
+        # block's /Discard run before treating it as released.
+        if ($un.Code -ne 0) { throw ('Unmount/Commit failed for ' + $BootWim + ' (exit ' + $un.Code + '); see ' + $LogFile + '.') }
         $mounted = $false
-        if ($un.Code -ne 0) { throw ('Unmount/Commit failed for ' + $BootWim + ' (exit ' + $un.Code + ').') }
         return [pscustomobject]@{ Ok = $true; Applied = @($applied); Failed = @($failed); DriverStats = $driverStats; Error = '' }
     }
     catch {
