@@ -26,7 +26,9 @@ if (-not (Test-Path -LiteralPath $GuiPath -PathType Leaf)) {
 
 $psExe = (Get-Process -Id $PID).Path
 if (-not $psExe) { $psExe = 'powershell.exe' }
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+# A timestamp alone collides when this check and another run start in the same
+# second; the unique suffix keeps their redirected logs apart.
+$stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N')
 $outPath = Join-Path $env:TEMP ('winiso-guicheck-' + $stamp + '.out.log')
 $errPath = Join-Path $env:TEMP ('winiso-guicheck-' + $stamp + '.err.log')
 
