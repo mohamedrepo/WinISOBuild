@@ -2856,20 +2856,33 @@ function Invoke-WinISOServiceImage {
         }
 
         # Mid-build cleanup: run StartComponentCleanup on the serviced WIM to reclaim space.
-        # This operates on the mounted image that was committed, shrinking it for storage.
-        # Note: installedBuild is only defined when packages were actually applied.
+        # This re-mounts the committed image; the dedicated try/finally guarantees
+        # the cleanup mount is released even when DISM throws or cleanup fails, and
+        # every outcome (success, failure, skipped) is visible in $r.Steps.
         if ($CleanupAfterServicing -and $r.Status -eq 'Succeeded') {
-            # For mid-build cleanup, we need at least one index in imageResults
-            if ($imageResults.Count -gt 0) {
+            if ($imageResults.Count -eq 0) {
+                Add-WinISOLogLine -Path $log -Line 'Mid-build cleanup: skipped because no serviced index was recorded.'
+                $r.Steps.Add('Mid-build cleanup skipped: no serviced index was recorded.')
+            }
+            else {
                 $lastImg = $imageResults[$imageResults.Count - 1]
-                if ($lastImg.Health -match 'CheckHealth OK') {
+                if ([string]$lastImg.Health -notmatch 'CheckHealth OK') {
+                    Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: skipped because index ' + $lastImg.Index + ' did not pass CheckHealth.')
+                    $r.Steps.Add('Mid-build cleanup skipped: index ' + $lastImg.Index + ' health is not CheckHealth OK.')
+                }
+                else {
                     $cleanupMountDir = Join-Path $full 'Mount\phase4-cleanup'
                     if (-not (Test-Path -LiteralPath $cleanupMountDir)) {
                         [void](New-Item -ItemType Directory -Path $cleanupMountDir -Force)
                     }
-                    # Mount the servicing WIM for cleanup
-                    $cleanupMount = Invoke-WinISODism -Arguments @('/English', '/Mount-Image', ('/ImageFile:' + $installWim), ('/Index:' + $lastImg.Index), ('/MountDir:' + $cleanupMountDir)) -TimeoutSeconds 600 -LogPath $log
-                    if ($cleanupMount.ExitCode -eq 0) {
+                    $cleanupMounted = $false
+                    try {
+                        # Mount the servicing WIM for cleanup
+                        $cleanupMount = Invoke-WinISODism -Arguments @('/English', '/Mount-Image', ('/ImageFile:' + $installWim), ('/Index:' + $lastImg.Index), ('/MountDir:' + $cleanupMountDir)) -TimeoutSeconds 600 -LogPath $log
+                        if ($cleanupMount.ExitCode -ne 0) {
+                            throw ('mount failed (exit ' + $cleanupMount.ExitCode + ')')
+                        }
+                        $cleanupMounted = $true
                         $cleanupArgs = @('/English', ('/Image:' + $cleanupMountDir), '/Cleanup-Image', '/StartComponentCleanup')
                         if ($ResetBase) { $cleanupArgs += '/ResetBase' }
                         $cleanupResult = Invoke-WinISODism -Arguments $cleanupArgs -TimeoutSeconds 1800 -LogPath $log
@@ -2881,9 +2894,26 @@ function Invoke-WinISOServiceImage {
                             Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: StartComponentCleanup failed (exit ' + $cleanupResult.ExitCode + ')')
                             $r.Steps.Add('Mid-build cleanup: failed on index ' + $lastImg.Index + ' (exit ' + $cleanupResult.ExitCode + ')')
                         }
-                        # Unmount and commit cleanup changes
-                        $cleanupUnmount = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $cleanupMountDir), '/Commit') -TimeoutSeconds 600 -LogPath $log
-                        Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: unmounted with commit (exit ' + $cleanupUnmount.ExitCode + ')')
+                    }
+                    catch {
+                        $cleanupError = 'Mid-build cleanup: ' + $_.Exception.Message
+                        Add-WinISOLogLine -Path $log -Line ($cleanupError + '. The serviced image is unchanged; cleanup is best-effort.')
+                        $r.Steps.Add($cleanupError)
+                    }
+                    finally {
+                        if ($cleanupMounted) {
+                            $cleanupUnmount = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $cleanupMountDir), '/Commit') -TimeoutSeconds 600 -LogPath $log
+                            if ($cleanupUnmount.ExitCode -eq 0) {
+                                Add-WinISOLogLine -Path $log -Line 'Mid-build cleanup: unmounted with commit (exit 0)'
+                                $r.Steps.Add('Mid-build cleanup: cleanup mount released with /Commit.')
+                            }
+                            else {
+                                Add-WinISOLogLine -Path $log -Line ('WARNING: Mid-build cleanup: unmount/commit failed (exit ' + $cleanupUnmount.ExitCode + '); discarding the cleanup mount.')
+                                $discard = Invoke-WinISODism -Arguments @('/English', '/Unmount-Image', ('/MountDir:' + $cleanupMountDir), '/Discard') -TimeoutSeconds 600 -LogPath $log
+                                Add-WinISOLogLine -Path $log -Line ('Mid-build cleanup: fallback /Discard exit ' + $discard.ExitCode)
+                                $r.Steps.Add('Mid-build cleanup: unmount/commit failed (exit ' + $cleanupUnmount.ExitCode + ').')
+                            }
+                        }
                     }
                 }
             }
