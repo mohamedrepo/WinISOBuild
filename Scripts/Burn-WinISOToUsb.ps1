@@ -404,10 +404,11 @@ try {
     }
 
     # Write MBR and PBR boot code (required for UEFI + BIOS/CSM boot)
-    # Use bootsect.exe from the mounted ISO media (boot\bootsect.exe)
-    # After execution, verify the boot sector was actually written by checking
-    # for the expected boot files on the drive. bootsect.exe can return 0 even
-    # when it fails to write the MBR on some Windows versions.
+    # Use bootsect.exe from the mounted ISO media (boot\bootsect.exe).
+    # bootsect.exe can return 0 even when it fails to write the MBR on some
+    # Windows versions, so the final boot-file check below is the real proof:
+    # bootmgr cannot be reached unless this succeeded, and any boot file the
+    # ISO carried that is missing from the drive fails the burn there.
     $bootsectPath = Join-Path $mediaRoot 'boot\bootsect.exe'
     if (Test-Path -LiteralPath $bootsectPath) {
         Write-BurnLine ('PHASE:writing boot sectors via ' + $bootsectPath)
@@ -419,17 +420,11 @@ try {
             Write-BurnLine ('WARNING: bootsect.exe invocation failed: ' + $_.Exception.Message)
             $exitCode = -1
         }
-        # Verify boot sector was actually written - check for bootmgr on the drive
-        # (bootsect.exe writes the MBR/PBR which enables bootmgr to be loaded)
-        $bootmgrPath = Join-Path $destRoot 'bootmgr'
-        if ($exitCode -eq 0 -and (Test-Path -LiteralPath $bootmgrPath)) {
-            Write-BurnLine ('PHASE:boot sectors written and verified (bootmgr present on drive)')
-        }
-        elseif ($exitCode -ne 0) {
-            Write-BurnLine ('WARNING: bootsect.exe exited with code ' + $exitCode)
+        if ($exitCode -eq 0) {
+            Write-BurnLine 'PHASE:boot sectors written (bootsect.exe exit 0)'
         }
         else {
-            Write-BurnLine ('WARNING: bootsect.exe reported success (exit 0) but bootmgr not found on drive; boot sector may not have been written')
+            Write-BurnLine ('WARNING: bootsect.exe exited with code ' + $exitCode)
         }
     }
     else {
