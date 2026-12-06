@@ -40,7 +40,9 @@ function Get-IsoLetter {
         Start-Sleep -Milliseconds 500
         $now = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
         $new = @($now | Where-Object { $before -notcontains $_ })
-        foreach ($l in $new) { if (Test-Path -LiteralPath ("${l}:\sources\install.wim")) { return $l } }
+        foreach ($l in $new) {
+            if ((Test-Path -LiteralPath ("${l}:\sources\install.wim")) -or (Test-Path -LiteralPath ("${l}:\sources\install.esd"))) { return $l }
+        }
     }
     return ''
 }
@@ -51,8 +53,20 @@ if (Test-Path -LiteralPath $media) { Remove-Item -LiteralPath $media -Recurse -F
 [void](New-Item -ItemType Directory -Path $media -Force)
 Log ('extracting ISO -> ' + $media)
 $letter = Get-IsoLetter -IsoPath $SourceIso
-if (-not $letter) { throw 'could not mount the source ISO' }
-try { Copy-Item -Path ("${letter}:\*") -Destination $media -Recurse -Force }
+if (-not $letter) {
+    # Get-IsoLetter mounts before it can tell whether the media is usable;
+    # release that mount instead of leaking it on the error path.
+    Dismount-DiskImage -ImagePath $SourceIso -ErrorAction SilentlyContinue | Out-Null
+    throw 'could not mount the source ISO'
+}
+try {
+    # This path services install.wim directly; refuse ESD-only media before
+    # copying the whole tree.
+    if (-not (Test-Path -LiteralPath ("${letter}:\sources\install.wim"))) {
+        throw ('the source media has no sources\install.wim (ESD-only media is not supported by this path): ' + $SourceIso)
+    }
+    Copy-Item -Path ("${letter}:\*") -Destination $media -Recurse -Force
+}
 finally { Dismount-DiskImage -ImagePath $SourceIso -ErrorAction SilentlyContinue | Out-Null }
 Get-ChildItem -LiteralPath $media -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { if ($_.IsReadOnly) { $_.IsReadOnly = $false } }
 Log 'media extracted, read-only cleared'
@@ -182,8 +196,15 @@ Log ('mounting ' + $wim + ' index 1 -> ' + $mnt)
 $logDir = Join-Path (Split-Path -Parent ([System.IO.Path]::GetFullPath($UpdatesDir))) 'Logs'
 if (-not (Test-Path -LiteralPath $logDir)) { [void](New-Item -ItemType Directory -Path $logDir -Force) }
 $dismLog = Join-Path $logDir ('dism-integrate-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
-$null = & $script:Dism /English /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mnt /LogPath:$dismLog 2>&1 | Out-String
+$mount = Get-DismText -Arguments @('/English', '/Mount-Image', ('/ImageFile:' + $wim), '/Index:1', ('/MountDir:' + $mnt), ('/LogPath:' + $dismLog))
+if ($mount.Code -ne 0) {
+    throw ('DISM could not mount ' + $wim + ' (exit ' + $mount.Code + '). See ' + $dismLog)
+}
 $mounted = $true
+$commit = $true
+$commitOk = $false
+$servicedBuild = 0
+$servicedRevision = 0
 try {
     # Health before servicing: a damaged component store otherwise shows up as
     # an unrelated Add-Package failure much later.
@@ -199,6 +220,8 @@ try {
     $imageBuild = 0; $imageRevision = 0
     if ($mb.Success) { $imageBuild = [int]$mb.Groups[1].Value }
     if ($mr.Success) { $imageRevision = [int]$mr.Groups[1].Value }
+    $servicedBuild = $imageBuild
+    $servicedRevision = $imageRevision
     Log ('image level before integration: ' + $imageBuild + '.' + $imageRevision)
 
     foreach ($pkg in $Packages) {
@@ -211,33 +234,93 @@ try {
         }
         Log ('Add-Package ' + (Split-Path $pkg -Leaf))
         $r = & $script:Dism /English /Image:$mnt /Add-Package /PackagePath:$pkg /NoRestart /LogPath:$dismLog 2>&1 | Out-String
+        $addCode = $LASTEXITCODE
         $tail = (($r -split "`r?`n") | Where-Object { $_ -match 'Error|completed successfully|Processing|not applicable' } | Select-Object -Last 3) -join ' | '
         Log ('  -> ' + $tail)
+        if ($addCode -ne 0) {
+            $commit = $false
+            throw ('Add-Package failed for ' + (Split-Path $pkg -Leaf) + ' (exit ' + $addCode + '); see ' + $dismLog)
+        }
     }
-    Log 'new level:'
+
+    # Offline servicing keeps the WIM's own ServicePack Build at the source
+    # revision until first boot. The installed package identity records the
+    # level that was actually applied, so it is what the output name must use.
+    $gp = Get-DismText -Arguments @('/English', ('/Image:' + $mnt), '/Get-Packages')
+    if ($gp.Code -eq 0) {
+        $cur = ''
+        foreach ($line in @([string]$gp.Text -split "`r?`n")) {
+            $mi = [regex]::Match($line, '^\s*Package Identity\s*:\s*(.+?)\s*$')
+            if ($mi.Success) { $cur = $mi.Groups[1].Value; continue }
+            $ms = [regex]::Match($line, '^\s*State\s*:\s*(\w+)')
+            if (-not $cur -or -not $ms.Success) { continue }
+            if ($ms.Groups[1].Value -eq 'Installed') {
+                $mv = [regex]::Match($cur, '~(\d{5})\.(\d{1,6})\.')
+                if ($mv.Success) {
+                    $pb = [int]$mv.Groups[1].Value
+                    $pr = [int]$mv.Groups[2].Value
+                    if ($pb -eq $imageBuild -and $pr -gt $servicedRevision) {
+                        $servicedBuild = $pb
+                        $servicedRevision = $pr
+                    }
+                }
+            }
+            $cur = ''
+        }
+    }
+    Log ('image level after integration: ' + $servicedBuild + '.' + $servicedRevision)
+    Log 'image metadata after integration:'
     $gi = & $script:Dism /English /Get-ImageInfo /ImageFile:$wim /Index:1 2>&1 | Out-String
     (($gi -split "`r?`n") | Where-Object { $_ -match '^\s*(Version|ServicePack Build|Edition|Name)\s+:' } | ForEach-Object { $_.Trim() }) | ForEach-Object { Log ('  ' + $_) }
 }
+catch {
+    $commit = $false
+    throw
+}
 finally {
     if ($mounted) {
-        Log 'committing image'
-        $null = & $script:Dism /English /Unmount-Image /MountDir:$mnt /Commit 2>&1 | Out-String
-        Log 'commit done'
+        if ($commit) {
+            Log 'committing image'
+            $null = & $script:Dism /English /Unmount-Image /MountDir:$mnt /Commit 2>&1 | Out-String
+            $commitCode = $LASTEXITCODE
+            if ($commitCode -eq 0) {
+                $commitOk = $true
+                Log 'commit done'
+            }
+            else {
+                Log ('ERROR: commit failed with exit code ' + $commitCode + '; the image was not saved.')
+            }
+        }
+        else {
+            Log 'discarding image changes because servicing did not complete'
+            $null = & $script:Dism /English /Unmount-Image /MountDir:$mnt /Discard 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { Log ('WARNING: discard failed with exit code ' + $LASTEXITCODE + '; the mount may still be attached.') }
+            else { Log 'discard done' }
+        }
     }
+}
+if (-not $commitOk) {
+    throw ('the image changes were not committed; see ' + $dismLog)
 }
 
 if ($SkipRebuild) { Log 'SkipRebuild: done'; exit 0 }
 
 # ---------- 4. rebuild the ISO ----------
-$gi2 = & $script:Dism /English /Get-ImageInfo /ImageFile:$wim /Index:1 2>&1 | Out-String
-$mv = [regex]::Match($gi2, '(?im)^\s*Version\s+:\s*10\.0\.(\d+)'); $b = '0'; if ($mv.Success) { $b = $mv.Groups[1].Value }
-$mr = [regex]::Match($gi2, '(?im)^\s*ServicePack Build\s+:\s*(\d+)'); $rv = '0'; if ($mr.Success) { $rv = $mr.Groups[1].Value }
+$b = [string]$servicedBuild
+$rv = [string]$servicedRevision
 $name = 'windows11pro' + $b + '.' + $rv + '.iso'
 
 if (-not (Test-Path -LiteralPath $OutDir)) { [void](New-Item -ItemType Directory -Path $OutDir -Force) }
 $outIso = Join-Path $OutDir $name
 Log ('rebuilding ISO -> ' + $outIso)
 & $script:Oscdimg -m -o -u2 -udfver102 ('-bootdata:2#p0,e,b' + (Join-Path $media 'boot\etfsboot.com') + '#pEF,e,b' + (Join-Path $media 'efi\microsoft\boot\efisys.bin')) $media $outIso 2>$null | Select-Object -Last 4 | ForEach-Object { Log ('  ' + $_) }
+$oscdimgCode = $LASTEXITCODE
+if ($oscdimgCode -ne 0) {
+    throw ('oscdimg failed with exit code ' + $oscdimgCode + '; the ISO was not rebuilt. Any file at ' + $outIso + ' is from an earlier run.')
+}
+if (-not (Test-Path -LiteralPath $outIso)) {
+    throw ('oscdimg reported success but produced no file at ' + $outIso)
+}
 if (Test-Path -LiteralPath $outIso) {
     $sha = (Get-FileHash -LiteralPath $outIso -Algorithm SHA256).Hash
     Log ('ISO built: ' + $outIso + '  (' + [math]::Round((Get-Item $outIso).Length / 1GB, 2) + ' GB)')
@@ -260,5 +343,5 @@ if (Test-Path -LiteralPath $outIso) {
     $reportPath = Join-Path $OutDir 'OUTPUT-ISO-META.json'
     [System.IO.File]::WriteAllText($reportPath, ($meta | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
     Log ('recorded output ISO metadata: ' + $reportPath)
-} else { Log 'ISO NOT produced' }
+}
 Log 'DONE'
