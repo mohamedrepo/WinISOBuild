@@ -502,6 +502,14 @@ function Test-WinUnattendDocument {
     $eula = @($doc.SelectNodes("//*[local-name()='AcceptEula']"))
     if ($eula.Count -eq 0) { $problems += 'AcceptEula is missing from Microsoft-Windows-Setup/UserData' }
 
+    # An AutoLogon block with an empty Username is rejected by Setup.
+    foreach ($logon in @($doc.SelectNodes("//*[local-name()='AutoLogon']"))) {
+        $userNode = @($logon.SelectNodes("./*[local-name()='Username']"))
+        if ($userNode.Count -eq 0 -or -not $userNode[0].InnerText) {
+            $problems += 'an AutoLogon entry has no Username'
+        }
+    }
+
     return [pscustomobject]@{
         Ok         = ($problems.Count -eq 0)
         Problems   = @($problems)

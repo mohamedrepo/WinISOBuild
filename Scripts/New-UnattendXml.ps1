@@ -96,6 +96,11 @@ if ($createLocal -and -not $HideOnlineAccountScreens) {
 if ($createLocal -and -not $LocalAccountPassword) {
     Write-Warning 'LocalAccountName was provided without a password. The account will be created with a BLANK password (stored in plaintext in the XML). Strongly consider providing one.'
 }
+if ($AutoLogon -and -not $createLocal) {
+    # AutoLogon without a username emits <Username></Username>, which Setup
+    # rejects. Refuse to write a file that cannot work.
+    throw '-AutoLogon requires -LocalAccountName so the generated AutoLogon block has a username.'
+}
 
 function Write-WinUnattendComponent {
     # SUPPORTED MECHANISM: standard unattend component envelope with the
