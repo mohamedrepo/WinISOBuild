@@ -6,7 +6,11 @@
 #
 # It can also report ONLY the updates the target image is MISSING: it reads the
 # image's installed cumulative-update level and marks each candidate as
-# MISSED (newer than the image) or ALREADY-PRESENT.
+# MISSED (newer than the image) or ALREADY-PRESENT. Packages whose titles do
+# not carry a (build.revision) level - servicing stacks, .NET cumulative
+# updates, Safe OS and Setup dynamic updates - are classified UNKNOWN and are
+# kept in -MissedOnly mode: their absence cannot be proven from the image
+# level, so dropping them would silently skip recommended updates.
 #
 # Compatibility : Windows PowerShell 5.1 and PowerShell 7.
 # Encoding      : BOM-less UTF-8, ASCII-only.
@@ -340,6 +344,15 @@ function Get-WinISOMissedState {
     return 'already-present'
 }
 
+# The image level can prove a level-tagged package is already present, but it
+# cannot prove that for a package whose title carries no level (SSU, .NET,
+# dynamic updates). Those stay in -MissedOnly: dropping them would silently
+# skip updates the image has no way to report.
+function Select-WinISOMissedOnlyCandidates {
+    param([object[]]$Candidates = @())
+    return @(@($Candidates) | Where-Object { $_.MissedState -in @('missed', 'unknown') })
+}
+
 # Rows are kept only when they really target the requested build. The catalog
 # returns one row per (KB, version, architecture) and a search for a KB also
 # reloads rows for sibling builds, so filtering on the marketing version alone
@@ -424,7 +437,9 @@ function Get-WinISOIsoDriveLetter {
         Start-Sleep -Milliseconds 500
         $now = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
         $new = @($now | Where-Object { $before -notcontains $_ })
-        foreach ($l in $new) { if (Test-Path -LiteralPath ("${l}:\sources\install.wim")) { return $l } }
+        foreach ($l in $new) {
+            if ((Test-Path -LiteralPath ("${l}:\sources\install.wim")) -or (Test-Path -LiteralPath ("${l}:\sources\install.esd"))) { return $l }
+        }
     }
     return ''
 }
@@ -435,11 +450,11 @@ function Get-WinISOImageLevel {
     $res = @{ Build = 0; Revision = 0; Source = '' }
     if ($IsoPath -and (Test-Path -LiteralPath $IsoPath)) {
         $letter = ''
-        try { $letter = Get-WinISOIsoDriveLetter -IsoPath $IsoPath } catch { $letter = '' }
-        if ($letter) {
-            $wim = ("${letter}:\sources\install.wim")
-            if (-not (Test-Path -LiteralPath $wim)) { $wim = ("${letter}:\sources\install.esd") }
-            try {
+        try {
+            try { $letter = Get-WinISOIsoDriveLetter -IsoPath $IsoPath } catch { $letter = '' }
+            if ($letter) {
+                $wim = ("${letter}:\sources\install.wim")
+                if (-not (Test-Path -LiteralPath $wim)) { $wim = ("${letter}:\sources\install.esd") }
                 Write-Host ('  reading image level (fast) from ' + $wim)
                 $gi = & $script:Dism /English /Get-ImageInfo /ImageFile:$wim /Index:1 2>&1 | Out-String
                 $gmV = [regex]::Match($gi, '(?im)^\s*Version\s+:\s*10\.0\.(\d+)')
@@ -448,9 +463,11 @@ function Get-WinISOImageLevel {
                 if ($gmR.Success) { $res.Revision = [int]$gmR.Groups[1].Value }
                 if ($res.Build -gt 0) { $res.Source = 'image /Get-ImageInfo' }
             }
-            finally {
-                Dismount-DiskImage -ImagePath $IsoPath -ErrorAction SilentlyContinue | Out-Null
-            }
+        }
+        finally {
+            # The mount happens before the media is known to be usable, so the
+            # ISO must be dismounted on the '' path too, not only on success.
+            Dismount-DiskImage -ImagePath $IsoPath -ErrorAction SilentlyContinue | Out-Null
         }
     }
     if ($res.Build -eq 0) {
@@ -487,6 +504,13 @@ function Invoke-WinISOUpdateSelfTest {
     if ((Get-WinISOMissedState -Title '... (KB2) (26200.9550)' -ImageBuild 26200 -ImageRevision 9457) -ne 'missed') { $problems += 'missed-state should be missed for newer revision' }
     if ((Get-WinISOMissedState -Title '... (KB3) (26200.8037)' -ImageBuild 26200 -ImageRevision 9457) -ne 'already-present') { $problems += 'missed-state should be already-present for older revision' }
     if ((Get-WinISOMissedState -Title 'no build here' -ImageBuild 26200 -ImageRevision 9457) -ne 'unknown') { $problems += 'missed-state should be unknown without a build' }
+    $missedOnly = Select-WinISOMissedOnlyCandidates -Candidates @(
+        [pscustomobject]@{ MissedState = 'missed' },
+        [pscustomobject]@{ MissedState = 'unknown' },
+        [pscustomobject]@{ MissedState = 'already-present' }
+    )
+    if (@($missedOnly).Count -ne 2) { $problems += ('missed-only selection expected missed+unknown, got ' + @($missedOnly).Count) }
+    if (@($missedOnly | Where-Object { $_.MissedState -eq 'unknown' }).Count -ne 1) { $problems += 'missed-only selection dropped an unknown-level package' }
     if ((Get-WinISOKindFromTitle -Title '2026-10 Setup Dynamic Update for Windows 11' -Fallback 'LatestCU') -ne 'SetupDU') { $problems += 'title kind should detect a setup dynamic update' }
     if ((Get-WinISOKindFromTitle -Title '2026-10 Cumulative Update for .NET Framework 3.5 and 4.8.1' -Fallback 'LatestCU') -ne 'DotNetCU') { $problems += 'title kind should detect a .NET cumulative update' }
     if ((Get-WinISOKindFromTitle -Title '2026-10 Safe OS Dynamic Update for Windows 11' -Fallback 'LatestCU') -ne 'SafeOS') { $problems += 'title kind should detect a safe OS dynamic update' }
@@ -740,7 +764,7 @@ foreach ($c in $candidates) {
 }
 
 $toProcess = $candidates
-if ($MissedOnly) { $toProcess = $missed }
+if ($MissedOnly) { $toProcess = Select-WinISOMissedOnlyCandidates -Candidates $candidates }
 
 if (@($toProcess).Count -eq 0) {
     if ($MissedOnly) { Write-Host ''; Write-Host ('No missed updates: the image is already at ' + $imgLevel.Build + '.' + $imgLevel.Revision + ' for every applicable package found.') }
@@ -952,6 +976,7 @@ if (@($unusable).Count -gt 0 -or @($sizeFailures).Count -gt 0 -or @($hashFailure
 }
 else { Write-Host 'DL-VERDICT OK: every file is a CAB/MSU, matches its digest, and the set matches the catalog size.' }
 Write-Host ('Manifest: ' + $manifestPath)
-# A size mismatch is fatal: exit non-zero so the caller (GUI or orchestrator)
-# stops instead of servicing an image with a set the catalog never published.
-if (@($sizeFailures).Count -gt 0 -or @($unusable).Count -gt 0) { exit 1 }
+# A size mismatch, unusable container or digest failure is fatal: exit non-zero
+# so the caller (GUI or orchestrator) stops instead of servicing an image with
+# a set the catalog never published or a file that is not what it claims to be.
+if (@($sizeFailures).Count -gt 0 -or @($unusable).Count -gt 0 -or @($hashFailures).Count -gt 0) { exit 1 }
