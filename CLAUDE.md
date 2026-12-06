@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Injects drivers, applies OOBE/unattend configuration
 - Rebuilds a bootable ISO
 
-**Current version**: 1.16.1 (see `VERSION` file)
+**Current version**: 1.16.2 (see `VERSION` file)
 
 ## Key Scripts
 
