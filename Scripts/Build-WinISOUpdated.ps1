@@ -229,6 +229,20 @@ function Get-DismLevel {
     return @{ Build = $b; Revision = $r }
 }
 
+# A resumed run that already converted install.wim to install.esd cannot
+# re-validate the original -IndexList against the re-indexed ESD: the export
+# stage must be skipped and the ISO rebuilt from the ESD.
+function Test-WinISOEsdResume {
+    param(
+        [bool]$Resume,
+        [bool]$ReuseMedia,
+        [Parameter(Mandatory)][string]$MediaEsdPath,
+        [Parameter(Mandatory)][string]$MediaWimPath
+    )
+    return [bool]($Resume -and $ReuseMedia -and
+        (Test-Path -LiteralPath $MediaEsdPath) -and -not (Test-Path -LiteralPath $MediaWimPath))
+}
+
 function Get-KbFromName {
     param([string]$Name)
     $m = [regex]::Match([string]$Name, '(?i)kb(\d{6,8})')
@@ -289,6 +303,26 @@ Size : 26,770,709,765 bytes
     if ($lvl.Build -ne 26300) { $problems += ('build parse failed (got ' + $lvl.Build + ')') }
     if ($lvl.Revision -ne 9711) { $problems += ('revision parse failed (got ' + $lvl.Revision + ')') }
 
+    # ESD resume is only valid when the same media is reused and install.wim is
+    # gone; otherwise the normal export path must run.
+    $esdResumeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('winiso-esd-selftest-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [void](New-Item -ItemType Directory -Path $esdResumeDir -Force)
+        $esdFile = Join-Path $esdResumeDir 'install.esd'
+        $wimFile = Join-Path $esdResumeDir 'install.wim'
+        [System.IO.File]::WriteAllText($esdFile, 'esd')
+        if (-not (Test-WinISOEsdResume -Resume $true -ReuseMedia $true -MediaEsdPath $esdFile -MediaWimPath $wimFile)) { $problems += 'ESD resume was not detected when only install.esd exists' }
+        if (Test-WinISOEsdResume -Resume $false -ReuseMedia $true -MediaEsdPath $esdFile -MediaWimPath $wimFile) { $problems += 'ESD resume was detected without -Resume' }
+        if (Test-WinISOEsdResume -Resume $true -ReuseMedia $false -MediaEsdPath $esdFile -MediaWimPath $wimFile) { $problems += 'ESD resume was detected without reusable media' }
+        [System.IO.File]::WriteAllText($wimFile, 'wim')
+        if (Test-WinISOEsdResume -Resume $true -ReuseMedia $true -MediaEsdPath $esdFile -MediaWimPath $wimFile) { $problems += 'ESD resume was detected while install.wim still exists' }
+        Remove-Item -LiteralPath $esdFile -Force
+        if (Test-WinISOEsdResume -Resume $true -ReuseMedia $true -MediaEsdPath $esdFile -MediaWimPath $wimFile) { $problems += 'ESD resume was detected without install.esd' }
+    }
+    finally {
+        Remove-Item -LiteralPath $esdResumeDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     # Output naming: family + edition + build level, lower case and unseparated.
     $name11 = New-WinISOOutputName -EditionName 'Windows 11 Pro' -Build 26300 -Revision 10075 -Architecture 'x64'
     if ($name11 -ne 'windows11pro26300.10075.iso') { $problems += ('Windows 11 Pro output naming is wrong: ' + $name11) }
@@ -328,7 +362,7 @@ Size : 26,770,709,765 bytes
         foreach ($p in $problems) { Write-Host ('  - ' + $p) }
         exit 2
     }
-    Write-Host 'SELFTEST OK: KB extraction, DISM image-info and build parsing, Windows 10/11 and arm64 naming, per-architecture boot data, oscdimg discovery.'
+    Write-Host 'SELFTEST OK: KB extraction, DISM image-info and build parsing, Windows 10/11 and arm64 naming, per-architecture boot data, ESD resume detection, oscdimg discovery.'
     exit 0
 }
 
@@ -601,70 +635,105 @@ $levelSource = 'image metadata'
 $levelKb = ''
 
 try {
-    # 1-3. media copy and index export
-    Write-BuildStatus -Stage 'copy-media' -Percent 5
-    $export = Invoke-WinISOMediaExport -SourceIso $SourceIso -Media $media -IndexList $indexList `
-        -ReuseMedia:($Resume -and $reuseMedia) -ReuseExport:($Resume -and $reuseExport) -Force:$Force `
-        -LogFile $script:DismLog -Log { param($m) Write-Stage $m }
-    if (-not $export.Ok) { throw $export.Error }
-    $images = @($export.Images)
-    if ($images.Count -eq 0) { throw 'No image index was exported.' }
-    $primary = $images[0]
-    if ($primary.architecture) { $archToken = [string]$primary.architecture }
-    Complete-Stage -Name 'media-export' -MediaReady -Exported
-    Write-Stage ('  media ready with ' + $images.Count + ' index(es); architecture ' + $archToken)
-    Assert-NotStopped -Before 'servicing the first image index'
-
     $srcWim = Join-Path $media 'sources\install.wim'
+    $mediaEsd = Join-Path $media 'sources\install.esd'
+    # Stage 7b deletes install.wim after writing install.esd. The ESD carries
+    # only the exported editions and is re-indexed, so the original -IndexList
+    # cannot be validated against it. Rebuild the image metadata from the ESD
+    # and continue at the ISO stage instead of re-exporting.
+    $resumeFromEsd = Test-WinISOEsdResume -Resume ([bool]$Resume) -ReuseMedia ([bool]$reuseMedia) `
+        -MediaEsdPath $mediaEsd -MediaWimPath $srcWim
 
-    # 4-7. service every index
-    $position = 0
-    foreach ($im in $images) {
-        $position++
-        $newIndex = [int]$im.index
-        Assert-NotStopped -Before ('servicing index ' + $newIndex + ' (' + [string]$im.name + ')')
-        $pct = 20 + [int](35 * ($position - 1) / $images.Count)
-        if ($Resume -and ($script:ServicedIndexes -contains $newIndex)) {
-            Write-Stage ('Index ' + $newIndex + ' (' + $im.name + ') was already serviced in the previous run; reading its level')
-            $info = Invoke-Dism -Arguments @('/English', '/Get-ImageInfo', ('/ImageFile:' + $srcWim), ('/Index:' + $newIndex))
-            $lvl = Get-DismLevel -Text $info.Text
+    if ($resumeFromEsd) {
+        Write-Stage 'Resume: install.wim was already re-encoded as install.esd; skipping export and servicing'
+        $esdInfo = Invoke-Dism -Arguments @('/English', '/Get-ImageInfo', ('/ImageFile:' + $mediaEsd))
+        if ($esdInfo.Code -ne 0) { throw ('the re-encoded install.esd could not be read back (exit ' + $esdInfo.Code + '): ' + $esdInfo.Text.Trim()) }
+        $esdImages = @(ConvertFrom-TaskImageInfo -Text $esdInfo.Text)
+        if ($esdImages.Count -eq 0) { throw 'the re-encoded install.esd holds no image indexes.' }
+        $lvl = Get-DismLevel -Text $esdInfo.Text
+        $images = @()
+        for ($i = 0; $i -lt $esdImages.Count; $i++) {
+            $srcIndex = if ($i -lt @($indexList).Count) { [int]@($indexList)[$i] } else { ($i + 1) }
+            $ei = $esdImages[$i]
+            $images += [pscustomobject]@{
+                index = ($i + 1); source_index = $srcIndex; name = [string]$ei.name
+                description = [string]$ei.description; architecture = [string]$ei.architecture; size = [long]$ei.size
+            }
             $imageResults += [pscustomobject]@{
-                index = $newIndex; source_index = [int]$im.source_index; edition = [string]$im.name
-                build = $lvl.Build; revision = $lvl.Revision; resumed = $true
+                index = ($i + 1); source_index = $srcIndex; edition = [string]$ei.name
+                build = [int]$lvl.Build; revision = [int]$lvl.Revision; resumed = $true
                 applied = @(); already_present = @(); failed = @(); features = @()
                 drivers = [pscustomobject]@{ added = 0; failed = 0; total = 0 }
             }
-            continue
         }
-        Write-BuildStatus -Stage 'service-image' -Percent $pct -Detail ([string]$im.name)
-        $svc = Invoke-WinISOIndexServicing -Wim $srcWim -ImageIndex $newIndex -MountDir $mount -EditionName ([string]$im.name) `
-            -Packages $pkgList -DriverInfs $driverUnique -ForceUnsigned:(-not $SignedDriversOnly) `
-            -Capabilities $Capabilities -OptionalFeatures $OptionalFeatures -RemoveAppx $RemoveAppx `
-            -CapabilitySource $CapabilitySource -ScanHealth:$ScanHealth `
-            -StartComponentCleanup:$StartComponentCleanup -ResetBase:$ResetBase `
+        $primary = $images[0]
+        if ($primary.architecture) { $archToken = [string]$primary.architecture }
+        Write-Stage ('  install.esd holds ' + $images.Count + ' index(es); continuing at the ISO stage')
+    }
+    else {
+        # 1-3. media copy and index export
+        Write-BuildStatus -Stage 'copy-media' -Percent 5
+        $export = Invoke-WinISOMediaExport -SourceIso $SourceIso -Media $media -IndexList $indexList `
+            -ReuseMedia:($Resume -and $reuseMedia) -ReuseExport:($Resume -and $reuseExport) -Force:$Force `
             -LogFile $script:DismLog -Log { param($m) Write-Stage $m }
-        if (-not $svc.Ok) { throw ('Servicing index ' + $newIndex + ' failed: ' + $svc.Error) }
-        $imageResults += [pscustomobject]@{
-            index          = $newIndex
-            source_index   = [int]$im.source_index
-            edition        = [string]$im.name
-            build          = [int]$svc.LevelAfter.Build
-            revision       = [int]$svc.LevelAfter.Revision
-            build_before   = ([string]$svc.LevelBefore.Build + '.' + [string]$svc.LevelBefore.Revision)
-            resumed        = $false
-            applied        = @($svc.Applied)
-            already_present = @($svc.AlreadyPresent)
-            failed         = @($svc.FailedPackages)
-            features       = @($svc.Features)
-            drivers        = $svc.DriverStats
+        if (-not $export.Ok) { throw $export.Error }
+        $images = @($export.Images)
+        if ($images.Count -eq 0) { throw 'No image index was exported.' }
+        $primary = $images[0]
+        if ($primary.architecture) { $archToken = [string]$primary.architecture }
+        Complete-Stage -Name 'media-export' -MediaReady -Exported
+        Write-Stage ('  media ready with ' + $images.Count + ' index(es); architecture ' + $archToken)
+        Assert-NotStopped -Before 'servicing the first image index'
+
+        # 4-7. service every index
+        $position = 0
+        foreach ($im in $images) {
+            $position++
+            $newIndex = [int]$im.index
+            Assert-NotStopped -Before ('servicing index ' + $newIndex + ' (' + [string]$im.name + ')')
+            $pct = 20 + [int](35 * ($position - 1) / $images.Count)
+            if ($Resume -and ($script:ServicedIndexes -contains $newIndex)) {
+                Write-Stage ('Index ' + $newIndex + ' (' + $im.name + ') was already serviced in the previous run; reading its level')
+                $info = Invoke-Dism -Arguments @('/English', '/Get-ImageInfo', ('/ImageFile:' + $srcWim), ('/Index:' + $newIndex))
+                $lvl = Get-DismLevel -Text $info.Text
+                $imageResults += [pscustomobject]@{
+                    index = $newIndex; source_index = [int]$im.source_index; edition = [string]$im.name
+                    build = $lvl.Build; revision = $lvl.Revision; resumed = $true
+                    applied = @(); already_present = @(); failed = @(); features = @()
+                    drivers = [pscustomobject]@{ added = 0; failed = 0; total = 0 }
+                }
+                continue
+            }
+            Write-BuildStatus -Stage 'service-image' -Percent $pct -Detail ([string]$im.name)
+            $svc = Invoke-WinISOIndexServicing -Wim $srcWim -ImageIndex $newIndex -MountDir $mount -EditionName ([string]$im.name) `
+                -Packages $pkgList -DriverInfs $driverUnique -ForceUnsigned:(-not $SignedDriversOnly) `
+                -Capabilities $Capabilities -OptionalFeatures $OptionalFeatures -RemoveAppx $RemoveAppx `
+                -CapabilitySource $CapabilitySource -ScanHealth:$ScanHealth `
+                -StartComponentCleanup:$StartComponentCleanup -ResetBase:$ResetBase `
+                -LogFile $script:DismLog -Log { param($m) Write-Stage $m }
+            if (-not $svc.Ok) { throw ('Servicing index ' + $newIndex + ' failed: ' + $svc.Error) }
+            $imageResults += [pscustomobject]@{
+                index          = $newIndex
+                source_index   = [int]$im.source_index
+                edition        = [string]$im.name
+                build          = [int]$svc.LevelAfter.Build
+                revision       = [int]$svc.LevelAfter.Revision
+                build_before   = ([string]$svc.LevelBefore.Build + '.' + [string]$svc.LevelBefore.Revision)
+                resumed        = $false
+                applied        = @($svc.Applied)
+                already_present = @($svc.AlreadyPresent)
+                failed         = @($svc.FailedPackages)
+                features       = @($svc.Features)
+                drivers        = $svc.DriverStats
+            }
+            if ($script:ServicedIndexes -notcontains $newIndex) { $script:ServicedIndexes += $newIndex }
+            Complete-Stage -Name ('serviced-' + $newIndex) -MediaReady -Exported
         }
-        if ($script:ServicedIndexes -notcontains $newIndex) { $script:ServicedIndexes += $newIndex }
-        Complete-Stage -Name ('serviced-' + $newIndex) -MediaReady -Exported
     }
 
     # 6d. boot.wim (WinPE): storage drivers and the cumulative update
     Assert-NotStopped -Before 'servicing sources\boot.wim'
-    if (-not $SkipBootWim) {
+    if (-not $resumeFromEsd -and -not $SkipBootWim) {
         $bootWim = Join-Path $media 'sources\boot.wim'
         if (-not (Test-Path -LiteralPath $bootWim)) {
             Write-Stage ('boot.wim not found at ' + $bootWim + '; WinPE servicing skipped')
@@ -682,7 +751,7 @@ try {
 
     # 7b. optional ESD re-encode
     Assert-NotStopped -Before 're-encoding install.wim as install.esd'
-    if ($Esd) {
+    if (-not $resumeFromEsd -and $Esd) {
         Write-Stage 'STAGE 7b/9 re-encoding install.wim as install.esd (/Compress:recovery)'
         Write-BuildStatus -Stage 'compress-esd' -Percent 68
         $esdPath = Join-Path $media 'sources\install.esd'
@@ -700,6 +769,10 @@ try {
         $esdGb = [math]::Round((Get-Item -LiteralPath $esdPath).Length / 1GB, 2)
         Write-Stage ('  install.esd written: ' + $esdGb + ' GB (install.wim was ' + $wimGb + ' GB)')
         Remove-Item -LiteralPath $srcWim -Force
+        # The checkpoint must say the WIM is gone: a resume that re-runs the
+        # export would otherwise validate the original indexes against the
+        # re-indexed ESD and fail.
+        Complete-Stage -Name 'esd' -MediaReady -Exported
     }
 
     # 8. output name, media manifest, ISO
