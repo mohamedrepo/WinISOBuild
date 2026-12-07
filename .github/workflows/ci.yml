@@ -73,6 +73,10 @@ jobs:
         shell: powershell
         run: .\Scripts\Get-WinISOUpdates.ps1 -SelfTest
 
+      - name: VM test plan generator self-test
+        shell: powershell
+        run: .\Scripts\Test-ISOInVM.ps1 -SelfTest
+
   lint:
     name: PSScriptAnalyzer
     runs-on: windows-latest

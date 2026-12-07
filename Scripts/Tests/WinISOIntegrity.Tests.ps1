@@ -398,6 +398,19 @@ Describe 'Edition selection comparison' {
     }
 }
 
+Describe 'VM test plan generator' {
+    It 'passes its self-test without creating a VM' {
+        $r = Invoke-WinISOChild -ScriptPath (Join-Path $script:root 'Test-ISOInVM.ps1') -ScriptArgs @('-SelfTest')
+        $r.ExitCode | Should Be 0
+        $r.StdOut | Should Match 'self-test passed'
+    }
+
+    It 'refuses to generate a plan without an ISO' {
+        $r = Invoke-WinISOChild -ScriptPath (Join-Path $script:root 'Test-ISOInVM.ps1')
+        $r.ExitCode | Should Not Be 0
+    }
+}
+
 Describe 'USB burner answer file gate' {
     It 'refuses an unusable answer file before looking at any disk' {
         $bad = Join-Path $script:temp 'burn-bad.xml'

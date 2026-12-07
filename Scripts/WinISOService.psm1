@@ -3906,10 +3906,19 @@ function Invoke-WinISOVmTest {
             return $r
         }
         $gen = & $generator -IsoPath $iso -VmName $VmName -Hypervisor $Hypervisor -Action Generate -OutputDir (Join-Path $full 'Output\VM-Test')
+        if ($null -eq $gen -or -not $gen.Ok) {
+            $r.Status = 'Failed'
+            $detail = if ($null -ne $gen) { [string]$gen.Error } else { 'the generator returned no result' }
+            $r.Errors.Add('VM test plan generation failed: ' + $detail)
+            $r.Summary = 'VM test plan generation failed.'
+            Add-WinISOLogLine -Path $log -Line ('FAILED: ' + $detail)
+            return $r
+        }
         foreach ($k in @($gen.Artifacts.Keys)) {
             $r.Artifacts[$k] = [string]$gen.Artifacts[$k]
         }
         $r.Steps.Add('Hypervisor detection: Hyper-V=' + $gen.HyperVisorDetected.HyperV + ', VirtualBox=' + $gen.HyperVisorDetected.VirtualBox + ', chosen=' + $gen.ChosenHypervisor)
+        foreach ($w in @($gen.Warnings)) { $r.Steps.Add('WARNING: ' + [string]$w) }
         $r.Steps.Add('Generated VM definition and test plan; NO virtual machine was created or started and NO unattended install was triggered.')
         $r.Status = 'Skipped'
         $r.Reason = 'Test plan generated only. Installation tests are never executed automatically; success is only claimed after an operator runs the plan and every checklist item is recorded as passed.'
