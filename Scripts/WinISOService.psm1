@@ -1443,6 +1443,7 @@ function Invoke-WinISOInspectSource {
     $r = Get-WinISOResult -Phase 2 -Name 'ISO inspection'
     $log = New-WinISOLogPath -Workspace $Workspace -Tag 'Phase2-IsoInspection'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $attachedIsoPath = ''
     try {
         $full = [System.IO.Path]::GetFullPath($Workspace)
         $candidates = @(Find-WinISOSourceIso -Workspace $full -SourceIso $SourceIso)
@@ -1465,6 +1466,7 @@ function Invoke-WinISOInspectSource {
             $before = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
             try { $attach = Mount-DiskImage -ImagePath $source.FullName -PassThru -ErrorAction Stop } catch { $attach = $null }
             if ($null -ne $attach) {
+                $attachedIsoPath = [string]$source.FullName
                 $after = @((Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[A-Z]$' } | ForEach-Object { [string]$_.Name }))
                 $newLetters = @($after | Where-Object { $before -notcontains $_ })
                 foreach ($l in $newLetters) {
@@ -1653,6 +1655,20 @@ function Invoke-WinISOInspectSource {
         $r.Summary = 'ISO inspection threw an exception: ' + $msg
         Add-WinISOLogLine -Path $log -Line ('EXCEPTION: ' + $msg)
         return $r
+    }
+    finally {
+        # The inspection is read-only, but the ISO must not stay attached:
+        # a leaked mount keeps the file locked and shows up as a stale drive.
+        if ($attachedIsoPath) {
+            $dismounted = $false
+            try {
+                Dismount-DiskImage -ImagePath $attachedIsoPath -ErrorAction Stop | Out-Null
+                $dismounted = $true
+            }
+            catch { }
+            if ($dismounted) { Add-WinISOLogLine -Path $log -Line ('Dismounted inspection ISO: ' + $attachedIsoPath) }
+            else { Add-WinISOLogLine -Path $log -Line ('WARNING: could not dismount inspection ISO: ' + $attachedIsoPath) }
+        }
     }
 }
 
