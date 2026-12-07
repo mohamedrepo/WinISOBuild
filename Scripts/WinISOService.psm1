@@ -3759,17 +3759,35 @@ function Invoke-WinISOValidate {
                         if (Test-Path -LiteralPath $invPath) {
                             try {
                                 $inv = Get-Content -LiteralPath $invPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                                $srcCount = 0
+                                $srcImages = @()
                                 foreach ($wf in @($inv.wim_files)) {
-                                    if ($wf.kind -eq 'install') { $srcCount = @($wf.images).Count }
+                                    if ($wf.kind -eq 'install') { $srcImages = @($wf.images) }
                                 }
-                                $newNames = @($wi.Indexes | ForEach-Object { [string]$_.Name } | Sort-Object)
-                                $srcNames = @()
-                                foreach ($wf in @($inv.wim_files)) {
-                                    if ($wf.kind -eq 'install') { $srcNames = @($wf.images | ForEach-Object { [string]$_.name } | Sort-Object) }
+                                # Phase 4 may intentionally export only the selected
+                                # editions. The rebuilt image is then re-indexed, so
+                                # exact equality with the full source list is wrong;
+                                # only the recorded selection must survive.
+                                $selected = @()
+                                $servicingPath = Join-Path $full 'Reports\SERVICING-RESULTS.json'
+                                if (Test-Path -LiteralPath $servicingPath) {
+                                    try {
+                                        $servicing = Get-Content -LiteralPath $servicingPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                                        if ([bool]$servicing.exported_selection_only) {
+                                            $selected = @($servicing.source_indexes | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+                                        }
+                                    }
+                                    catch { $selected = @() }
                                 }
-                                $same = ($newNames.Count -eq $srcNames.Count) -and (@(Compare-Object $newNames $srcNames).Count -eq 0)
-                                $checks.Add([pscustomobject]@{ Check = 'Source-vs-destination inventory comparison'; Result = $(if ($same) { 'PASS' } else { 'FAIL' }); Detail = ('source indexes=' + $srcNames.Count + ', rebuilt indexes=' + $newNames.Count + ', names match=' + $same) })
+                                $newNames = @($wi.Indexes | ForEach-Object { [string]$_.Name })
+                                $cmp = Compare-WinISOMediaEditions -SourceImages @($srcImages) -RebuiltNames $newNames -SelectedIndexes $selected
+                                $detail = ('expected=' + @($cmp.Expected).Count + ', rebuilt=' + @($cmp.Rebuilt).Count)
+                                if (-not $cmp.Ok) {
+                                    if (@($cmp.Missing).Count -gt 0) { $detail += '; missing=' + (@($cmp.Missing) -join ', ') }
+                                    if (@($cmp.Extra).Count -gt 0) { $detail += '; unexpected=' + (@($cmp.Extra) -join ', ') }
+                                    if (@($cmp.Unknown).Count -gt 0) { $detail += '; not in source=' + (@($cmp.Unknown) -join ', ') }
+                                }
+                                if (@($selected).Count -gt 0) { $detail += '; intentional edition selection: source index(es) ' + (@($selected) -join ', ') }
+                                $checks.Add([pscustomobject]@{ Check = 'Source-vs-destination inventory comparison'; Result = $(if ($cmp.Ok) { 'PASS' } else { 'FAIL' }); Detail = $detail })
                             }
                             catch {
                                 $checks.Add([pscustomobject]@{ Check = 'Source-vs-destination inventory comparison'; Result = 'FAIL'; Detail = 'could not read ISO-INVENTORY.json: ' + $_.Exception.Message })

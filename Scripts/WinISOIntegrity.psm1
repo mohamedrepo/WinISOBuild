@@ -1080,6 +1080,45 @@ function Test-WinISOMediaManifest {
 }
 
 # ---------------------------------------------------------------------------
+# Edition-selection comparison (Phase 8 validation)
+# ---------------------------------------------------------------------------
+
+# Compares the editions inside the rebuilt media with the source inventory.
+# Phase 4 may intentionally export only the editions selected with -ImageIndexes,
+# so equality with the full source list is not required when a selection was
+# recorded: the rebuilt set must instead match the selected source indexes and
+# must never invent an edition the source did not have.
+function Compare-WinISOMediaEditions {
+    param(
+        [object[]]$SourceImages = @(),
+        [string[]]$RebuiltNames = @(),
+        [int[]]$SelectedIndexes = @()
+    )
+    $source = @($SourceImages | Where-Object { $_ })
+    $sourceNames = @($source | ForEach-Object { [string]$_.name } | Where-Object { $_ } | Sort-Object)
+    $rebuilt = @($RebuiltNames | Where-Object { $_ } | Sort-Object)
+
+    $expected = @($sourceNames)
+    if (@($SelectedIndexes).Count -gt 0) {
+        $expected = @($source | Where-Object { @($SelectedIndexes) -contains [int]$_.index } |
+            ForEach-Object { [string]$_.name } | Where-Object { $_ } | Sort-Object)
+    }
+
+    $unknown = @($rebuilt | Where-Object { $sourceNames -notcontains $_ })
+    $missing = @($expected | Where-Object { $rebuilt -notcontains $_ })
+    $extra = @($rebuilt | Where-Object { $expected -notcontains $_ })
+
+    return [pscustomobject]@{
+        Ok       = ($unknown.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0)
+        Expected = @($expected)
+        Rebuilt  = @($rebuilt)
+        Unknown  = @($unknown)
+        Missing  = @($missing)
+        Extra    = @($extra)
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Mounted-image inspection (stale mounts left by a killed build)
 # ---------------------------------------------------------------------------
 

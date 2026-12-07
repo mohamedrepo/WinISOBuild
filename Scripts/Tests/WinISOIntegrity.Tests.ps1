@@ -364,6 +364,40 @@ Describe 'Media manifest and answer-file secrets' {
     }
 }
 
+Describe 'Edition selection comparison' {
+    $script:editionSource = @(
+        [pscustomobject]@{ index = 1; name = 'Windows 11 Pro' },
+        [pscustomobject]@{ index = 2; name = 'Windows 11 Home' }
+    )
+
+    It 'accepts a rebuilt subset that matches the intentional selection' {
+        $r = Compare-WinISOMediaEditions -SourceImages $script:editionSource `
+             -RebuiltNames @('Windows 11 Pro') -SelectedIndexes @(1)
+        $r.Ok | Should Be $true
+        (@($r.Expected) -join '|') | Should Be 'Windows 11 Pro'
+    }
+
+    It 'rejects a subset when no selection was recorded' {
+        $r = Compare-WinISOMediaEditions -SourceImages $script:editionSource -RebuiltNames @('Windows 11 Pro')
+        $r.Ok | Should Be $false
+        (@($r.Missing) -join '|') | Should Be 'Windows 11 Home'
+    }
+
+    It 'rejects an edition that was never in the source' {
+        $r = Compare-WinISOMediaEditions -SourceImages $script:editionSource `
+             -RebuiltNames @('Windows 11 Pro', 'Windows 11 Enterprise') -SelectedIndexes @(1)
+        $r.Ok | Should Be $false
+        (@($r.Unknown) -join '|') | Should Be 'Windows 11 Enterprise'
+        (@($r.Extra) -join '|') | Should Be 'Windows 11 Enterprise'
+    }
+
+    It 'accepts the full source set without a selection' {
+        $r = Compare-WinISOMediaEditions -SourceImages $script:editionSource `
+             -RebuiltNames @('Windows 11 Home', 'Windows 11 Pro')
+        $r.Ok | Should Be $true
+    }
+}
+
 Describe 'USB burner answer file gate' {
     It 'refuses an unusable answer file before looking at any disk' {
         $bad = Join-Path $script:temp 'burn-bad.xml'
