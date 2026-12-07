@@ -1249,7 +1249,12 @@ function Invoke-WinISOEnvironmentAudit {
         # PowerShell
         $audit.PowerShellVersion = $PSVersionTable.PSVersion.ToString()
         $audit.PowerShellEdition = [string]$PSVersionTable.PSEdition
-        $audit.PowerShellClrVersion = $PSVersionTable.CLRVersion.ToString()
+        # PowerShell 7 does not expose CLRVersion; Environment.Version is the
+        # equivalent .NET runtime version there.
+        $clrVersion = ''
+        if ($PSVersionTable.ContainsKey('CLRVersion')) { $clrVersion = [string]$PSVersionTable.CLRVersion }
+        if (-not $clrVersion) { $clrVersion = [string][System.Environment]::Version }
+        $audit.PowerShellClrVersion = $clrVersion
         $pwshCmd = Get-Command pwsh.exe -ErrorAction SilentlyContinue
         $audit.Pwsh7Available = ($null -ne $pwshCmd)
         $audit.Pwsh7Path = if ($pwshCmd) { [string]$pwshCmd.Source } else { '' }
