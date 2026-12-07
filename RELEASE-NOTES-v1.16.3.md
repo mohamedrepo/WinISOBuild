@@ -1,6 +1,6 @@
 # v1.16.3 - inspection, validation, resume and Phase 9 fixes
 
-Ten defects found in two review passes over the servicing, build and validation
+Nine defects found in two review passes over the servicing, build and validation
 paths. The two most visible ones were a Phase 2 inspection that never released
 the source ISO and a Phase 8 comparison that failed every build using an
 intentional edition selection.
